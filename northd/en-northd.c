@@ -73,6 +73,10 @@ northd_get_input_data(struct engine_node *node,
         engine_ovsdb_node_get_index(
             engine_get_input("SB_service_monitor", node),
             "sbrec_service_monitor_by_learned_type");
+    input_data->nbrec_nat_by_logical_port =
+        engine_ovsdb_node_get_index(
+            engine_get_input("NB_nat", node),
+            "nbrec_nat_by_logical_port");
 
     input_data->nbrec_static_mac_binding_table =
         EN_OVSDB_GET(engine_get_input("NB_static_mac_binding", node));

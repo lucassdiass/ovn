@@ -13130,6 +13130,300 @@ ignored_dp=ls0
 AT_CLEANUP
 ])
 
+AT_SETUP([Virtual port incremental processing])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl --wait=sb lsp-add sw0 vif0 \
+    -- lsp-set-addresses vif0 "00:00:00:00:00:01 10.0.0.4"
+
+# Creating a virtual port should be incrementally processed.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add sw0 vip0 \
+    -- lsp-set-type vip0 virtual \
+    -- set Logical_Switch_Port vip0 \
+        options:virtual-ip=10.0.0.10 options:virtual-parents=vif0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+# The bind_vport flow for the virtual port is present.
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_in_arp_rsp | grep bind_vport \
+    | ovn_strip_lflows], [0], [dnl
+  table=??(ls_in_arp_rsp      ), priority=100  , match=(inport == "vif0" && ((arp.op == 1 && arp.spa == 10.0.0.10 && arp.tpa == 10.0.0.10) || (arp.op == 2 && arp.spa == 10.0.0.10))), action=(bind_vport("vip0", inport); next;)
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Updates of an existing virtual port go through the incremental path as well.
+check ovn-nbctl --wait=sb lsp-add sw0 vif1 \
+    -- lsp-set-addresses vif1 "00:00:00:00:00:02 10.0.0.5"
+
+# Changing virtual-parents.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb set Logical_Switch_Port vip0 \
+    options:virtual-parents=vif0,vif1
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_in_arp_rsp | grep bind_vport \
+    | ovn_strip_lflows], [0], [dnl
+  table=??(ls_in_arp_rsp      ), priority=100  , match=(inport == "vif0" && ((arp.op == 1 && arp.spa == 10.0.0.10 && arp.tpa == 10.0.0.10) || (arp.op == 2 && arp.spa == 10.0.0.10))), action=(bind_vport("vip0", inport); next;)
+  table=??(ls_in_arp_rsp      ), priority=100  , match=(inport == "vif1" && ((arp.op == 1 && arp.spa == 10.0.0.10 && arp.tpa == 10.0.0.10) || (arp.op == 2 && arp.spa == 10.0.0.10))), action=(bind_vport("vip0", inport); next;)
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Changing virtual-ip.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb set Logical_Switch_Port vip0 \
+    options:virtual-ip=10.0.0.20
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_in_arp_rsp | grep bind_vport \
+    | ovn_strip_lflows], [0], [dnl
+  table=??(ls_in_arp_rsp      ), priority=100  , match=(inport == "vif0" && ((arp.op == 1 && arp.spa == 10.0.0.20 && arp.tpa == 10.0.0.20) || (arp.op == 2 && arp.spa == 10.0.0.20))), action=(bind_vport("vip0", inport); next;)
+  table=??(ls_in_arp_rsp      ), priority=100  , match=(inport == "vif1" && ((arp.op == 1 && arp.spa == 10.0.0.20 && arp.tpa == 10.0.0.20) || (arp.op == 2 && arp.spa == 10.0.0.20))), action=(bind_vport("vip0", inport); next;)
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Changing addresses.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-set-addresses vip0 "00:00:00:00:00:20 10.0.0.20"
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_in_l2_lkup | \
+    grep -c '00:00:00:00:00:20'], [0], [ignore])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Removing a parent.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb set Logical_Switch_Port vip0 \
+    options:virtual-parents=vif1
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_in_arp_rsp | grep bind_vport \
+    | ovn_strip_lflows], [0], [dnl
+  table=??(ls_in_arp_rsp      ), priority=100  , match=(inport == "vif1" && ((arp.op == 1 && arp.spa == 10.0.0.20 && arp.tpa == 10.0.0.20) || (arp.op == 2 && arp.spa == 10.0.0.20))), action=(bind_vport("vip0", inport); next;)
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Deleting a virtual port should be incrementally processed.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del vip0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+# The bind_vport flow for the virtual port is gone.
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_in_arp_rsp | grep bind_vport \
+    | ovn_strip_lflows], [0], [])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Virtual port incremental processing fallback with distributed NAT])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-sbctl chassis-add gw1 geneve 127.0.0.1
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+
+# Distributed gateway port so that dnat_and_snat NATs become distributed.
+check ovn-nbctl ls-add public
+check ovn-nbctl lrp-add lr0 lr0-public 00:00:20:20:12:13 172.168.0.100/24
+check ovn-nbctl --wait=sb lsp-add-router-port public public-lr0 lr0-public
+check ovn-nbctl lsp-add-localnet-port public ln-public public
+check ovn-nbctl --wait=sb lrp-set-gateway-chassis lr0-public gw1 20
+
+# Parent VIF and the virtual port.  No NAT references it yet, so creating it is
+# incrementally processed.
+check ovn-nbctl --wait=sb lsp-add sw0 vif0 \
+    -- lsp-set-addresses vif0 "00:00:20:20:12:01 10.0.0.4"
+check ovn-nbctl --wait=sb lsp-add sw0 vip0 \
+    -- lsp-set-type vip0 virtual \
+    -- set Logical_Switch_Port vip0 \
+        options:virtual-ip=10.0.0.5 options:virtual-parents=vif0
+
+# Distributed dnat_and_snat whose logical_port is the virtual port 'vip0'.
+# The router's S_ROUTER_IN_GW_REDIRECT drop flow for this NAT depends on
+# 'vip0' being a virtual port, but that flow is owned by the router datapath's
+# lflow_ref, not by 'vip0'.
+check ovn-nbctl --wait=sb lr-nat-add lr0 dnat_and_snat \
+    172.168.0.110 10.0.0.5 vip0 30:54:00:00:00:03
+
+# Deleting the virtual port must fall back to recompute.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del vip0
+check_engine_compute northd recompute
+check_engine_compute lflow recompute
+
+# Re-creating the virtual port (still referenced by the NAT) must also fall
+# back to recompute.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add sw0 vip0 \
+    -- lsp-set-type vip0 virtual \
+    -- set Logical_Switch_Port vip0 \
+        options:virtual-ip=10.0.0.5 options:virtual-parents=vif0
+check_engine_compute northd recompute
+check_engine_compute lflow recompute
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Virtual port incremental processing fallback with distributed NAT on a non-connected router])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-sbctl chassis-add gw1 geneve 127.0.0.1
+
+# lr0 has a distributed gateway port, so its dnat_and_snat NATs are
+# distributed.
+check ovn-nbctl lr-add lr0
+check ovn-nbctl ls-add public
+check ovn-nbctl lrp-add lr0 lr0-public 00:00:20:20:12:13 172.168.0.100/24
+check ovn-nbctl --wait=sb lsp-add-router-port public public-lr0 lr0-public
+check ovn-nbctl lsp-add-localnet-port public ln-public public
+check ovn-nbctl --wait=sb lrp-set-gateway-chassis lr0-public gw1 20
+
+# The virtual port lives on sw1, which hangs off lr1 and is not connected to
+# lr0 (lr0 would reach it through a static route or a transit network).
+check ovn-nbctl ls-add sw1
+check ovn-nbctl lr-add lr1
+check ovn-nbctl lrp-add lr1 lr1-sw1 00:00:00:00:ff:11 10.1.0.1/24
+check ovn-nbctl --wait=sb lsp-add-router-port sw1 sw1-lr1 lr1-sw1
+check ovn-nbctl --wait=sb lsp-add sw1 vif1 \
+    -- lsp-set-addresses vif1 "00:00:20:20:12:11 10.1.0.4"
+
+# Distributed dnat_and_snat on lr0 whose logical_port is the (not yet
+# created) virtual port 'vip1'.
+# (lr-nat-add requires the logical port to exist, so create the NAT row
+# directly.)
+check_uuid ovn-nbctl --wait=sb \
+    -- --id=@nat create NAT type=dnat_and_snat external_ip=172.168.0.120 \
+        logical_ip=10.1.0.5 logical_port=vip1 \
+        external_mac='"30:54:00:00:00:13"' \
+    -- add Logical_Router lr0 nat @nat
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_gw_redirect | \
+    grep priority=80 | grep -c 'ip4.src == 10.1.0.5'], [1], [0
+])
+
+# Creating the virtual port must fall back to recompute, which adds lr0's
+# drop flow for the NAT.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add sw1 vip1 \
+    -- lsp-set-type vip1 virtual \
+    -- set Logical_Switch_Port vip1 \
+        options:virtual-ip=10.1.0.5 options:virtual-parents=vif1
+check_engine_compute northd recompute
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_gw_redirect | \
+    grep priority=80 | grep -c 'ip4.src == 10.1.0.5'], [0], [1
+])
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# So must updating it.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb set Logical_Switch_Port vip1 \
+    options:virtual-ip=10.1.0.6
+check_engine_compute northd recompute
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# And deleting it, which removes the drop flow.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del vip1
+check_engine_compute northd recompute
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_gw_redirect | \
+    grep priority=80 | grep -c 'ip4.src == 10.1.0.5'], [1], [0
+])
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Virtual port incremental processing fallback with dynamic routing])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lr-add lr0 \
+    -- set Logical_Router lr0 options:dynamic-routing=true
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24 \
+    -- set Logical_Router_Port lr0-sw0 \
+        options:dynamic-routing-redistribute=connected-as-host
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+
+check ovn-nbctl --wait=sb lsp-add sw0 vif0 \
+    -- lsp-set-addresses vif0 "00:00:00:00:00:01 10.0.0.4"
+
+# Creating a virtual port on a switch connected to a dynamic-routing router
+# must fall back to recompute: advertised host routes for virtual ports depend
+# on the SB "virtual_parent" (claim), which the incremental path does not
+# track.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add sw0 vip0 \
+    -- lsp-set-type vip0 virtual \
+    -- set Logical_Switch_Port vip0 \
+        options:virtual-ip=10.0.0.5 options:virtual-parents=vif0
+check_engine_compute northd recompute
+
+# Not claimed yet, so no host route is advertised for the virtual IP.
+check_row_count Advertised_Route 0 ip_prefix=10.0.0.5
+
+# Claiming the virtual port sets its SB "virtual_parent", which northd
+# reflects as an "up"-only change on the NB port.  That change must fall back
+# to recompute so that the host route of the virtual port gets advertised.
+check ovn-nbctl --wait=sb lsp-set-addresses vip0 "00:00:00:00:00:05 10.0.0.5"
+check ovn-sbctl chassis-add hv1 geneve 127.0.0.1
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-sbctl lsp-bind vip0 hv1 \
+    -- set Port_Binding vip0 virtual_parent=vif0
+wait_row_count nb:Logical_Switch_Port 1 name=vip0 up=true
+check ovn-nbctl --wait=sb sync
+check_engine_compute northd recompute
+check_row_count Advertised_Route 1 ip_prefix=10.0.0.5
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Deleting it must also fall back to recompute.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del vip0
+check_engine_compute northd recompute
+check_row_count Advertised_Route 0 ip_prefix=10.0.0.5
+
+# Without "connected-as-host" the router never advertises host routes for the
+# virtual port, so there is nothing to fall back for.
+check ovn-nbctl --wait=sb set Logical_Router_Port lr0-sw0 \
+    options:dynamic-routing-redistribute=connected
+
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add sw0 vip0 \
+    -- lsp-set-type vip0 virtual \
+    -- set Logical_Switch_Port vip0 \
+        options:virtual-ip=10.0.0.5 options:virtual-parents=vif0
+check_engine_compute northd incremental
+
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del vip0
+check_engine_compute northd incremental
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
 OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([SB Port binding incremental processing])
 ovn_start

@@ -91,6 +91,7 @@ struct northd_input {
     struct ovsdb_idl_index *sbrec_ip_mcast_by_dp;
     struct ovsdb_idl_index *sbrec_fdb_by_dp_and_port;
     struct ovsdb_idl_index *sbrec_service_monitor_by_learned_type;
+    struct ovsdb_idl_index *nbrec_nat_by_logical_port;
 };
 
 /* A collection of datapaths. E.g. all logical switch datapaths, or all
