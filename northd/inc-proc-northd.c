@@ -80,7 +80,8 @@ static struct engine *engine;
     NB_NODE(network_function) \
     NB_NODE(network_function_group) \
     NB_NODE(logical_switch_port_health_check) \
-    NB_NODE(logical_router_static_route)
+    NB_NODE(logical_router_static_route) \
+    NB_NODE(nat)
 
     enum nb_engine_node {
 #define NB_NODE(NAME) NB_##NAME,
@@ -264,6 +265,9 @@ inc_proc_northd_init(struct ovsdb_idl_loop *nb,
     engine_add_input(&en_northd, &en_nb_network_function_group, NULL);
     engine_add_input(&en_northd, &en_nb_logical_switch_port_health_check,
                      NULL);
+    /* NAT changes reach northd through their logical router; this input only
+     * provides the 'nbrec_nat_by_logical_port' index. */
+    engine_add_input(&en_northd, &en_nb_nat, engine_noop_handler);
 
     engine_add_input(&en_northd, &en_sb_chassis, NULL);
     /* northd uses SB Encap mainly to get the index for requested-encap-ip
@@ -605,6 +609,12 @@ inc_proc_northd_init(struct ovsdb_idl_loop *nb,
     engine_ovsdb_node_add_index(&en_sb_port_binding,
                                 "sbrec_port_binding_by_name",
                                 sbrec_port_binding_by_name);
+
+    struct ovsdb_idl_index *nbrec_nat_by_logical_port
+        = ovsdb_idl_index_create1(nb->idl, &nbrec_nat_col_logical_port);
+    engine_ovsdb_node_add_index(&en_nb_nat,
+                                "nbrec_nat_by_logical_port",
+                                nbrec_nat_by_logical_port);
 
     struct ovsdb_idl_index *nbrec_mirror_by_type_and_sink
         = ovsdb_idl_index_create2(nb->idl, &nbrec_mirror_col_type,
