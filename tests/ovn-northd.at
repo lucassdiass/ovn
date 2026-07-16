@@ -13544,6 +13544,631 @@ CHECK_NO_CHANGE_AFTER_RECOMPUTE
 OVN_CLEANUP_NORTHD
 AT_CLEANUP
 
+AT_SETUP([Router port incremental processing])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+check ovn-nbctl --wait=sb lsp-add sw0 vif0 \
+    -- lsp-set-addresses vif0 "00:00:00:00:00:01 10.0.0.4"
+
+# Connecting the switch to the pre-existing LRP should be incrementally
+# processed (the Logical_Router row is untouched, so it is only a new LSP).
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+# The peer relationship is reflected on both SB port bindings.
+AT_CHECK([ovn-sbctl get port_binding sw0-lr0 type], [0], [dnl
+patch
+])
+AT_CHECK([ovn-sbctl get port_binding sw0-lr0 options:peer], [0], [dnl
+lr0-sw0
+])
+AT_CHECK([ovn-sbctl get port_binding lr0-sw0 options:peer], [0], [dnl
+sw0-lr0
+])
+
+# The router port L2 lookup flow is present on the switch.
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_in_l2_lkup | grep sw0-lr0 \
+    | grep -c 'eth.dst == 00:00:00:00:ff:01'], [0], [1
+])
+
+# The sibling VIF's ARP-resolve flow was regenerated on the router pipeline
+# (it depends on sw0's set of router ports).
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_arp_resolve \
+    | grep 'reg0 == 10.0.0.4' | grep -c 'eth.dst = 00:00:00:00:00:01'], [0], [1
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Disconnecting the switch from the router should be incrementally processed.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del sw0-lr0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+# The peer LRP port binding no longer references the deleted switch port.
+AT_CHECK([ovn-sbctl get port_binding lr0-sw0 options:peer],
+[1], [], [ovn-sbctl: no key "peer" in Port_Binding record "lr0-sw0" column options
+])
+
+# The router port L2 lookup flow and the VIF's ARP-resolve flow are gone.
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_in_l2_lkup | grep -c sw0-lr0],
+    [1], [0
+])
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_arp_resolve \
+    | grep -c 'reg0 == 10.0.0.4'], [1], [0
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Router port incremental processing with multiple router ports])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-sw0-a 00:00:00:00:ff:01 10.0.0.1/24
+check ovn-nbctl lrp-add lr0 lr0-sw0-b 00:00:00:00:ff:02 20.0.0.1/24
+check ovn-nbctl --wait=sb lsp-add sw0 vif0 \
+    -- lsp-set-addresses vif0 "00:00:00:00:00:01 10.0.0.4"
+
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0-a lr0-sw0-a
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+# A second router port to the same logical router is also incrementally
+# processed.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0-b lr0-sw0-b
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+AT_CHECK([ovn-sbctl get port_binding lr0-sw0-a options:peer], [0], [dnl
+sw0-lr0-a
+])
+AT_CHECK([ovn-sbctl get port_binding lr0-sw0-b options:peer], [0], [dnl
+sw0-lr0-b
+])
+
+# The inter-router-port ARP-resolve flows are owned by the sibling switch
+# ports' lflow_refs, so adding the second router port must have regenerated
+# the first one's flows too.
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_arp_resolve \
+    | grep 'outport == "lr0-sw0-a"' | grep -c 'reg0 == 20.0.0.1'], [0], [1
+])
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_arp_resolve \
+    | grep 'outport == "lr0-sw0-b"' | grep -c 'reg0 == 10.0.0.1'], [0], [1
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Removing one of them is incrementally processed as well.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del sw0-lr0-b
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_arp_resolve \
+    | grep -c 'reg0 == 20.0.0.1'], [1], [0
+])
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_arp_resolve \
+    | grep 'reg0 == 10.0.0.4' | grep -c 'eth.dst = 00:00:00:00:00:01'], [0], [1
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del sw0-lr0-a
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Router port incremental processing with a VIF created in the same transaction])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+check ovn-nbctl lsp-add sw0 vif0 \
+    -- lsp-set-addresses vif0 "00:00:00:00:00:01 10.0.0.4"
+check ovn-nbctl --wait=sb sync
+
+# Create a VIF and the router port in the same transaction.  The new VIF is
+# tracked as created, and must not also be re-tracked as an updated sibling
+# of the new router port.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb \
+    -- lsp-add sw0 vif1 \
+    -- lsp-set-addresses vif1 "00:00:00:00:00:02 10.0.0.5" \
+    -- lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+# Both the existing and the new VIF got their ARP-resolve flows on the peer
+# router.
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_arp_resolve | \
+    grep -c 'outport == "lr0-sw0" && reg0 == 10.0.0.4'], [0], [1
+])
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_arp_resolve | \
+    grep -c 'outport == "lr0-sw0" && reg0 == 10.0.0.5'], [0], [1
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Deleting the new VIF alone removes its ARP-resolve flow: its flows were
+# linked to its lflow_ref only once.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del vif1
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep -c 'reg0 == 10.0.0.5'], [1], [0
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Delete a VIF and the router port in the same transaction.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb -- lsp-del vif0 -- lsp-del sw0-lr0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep -c 'lr0-sw0" && reg0'], [1], [0
+])
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep -c 'sw0-lr0'], [1], [0
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Router port incremental processing with static routes])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+check ovn-nbctl lrp-add lr0 lr0-sw1 00:00:00:00:ff:02 20.0.0.1/24
+check ovn-nbctl lsp-add sw0 vif0 \
+    -- lsp-set-addresses vif0 "00:00:00:00:00:01 10.0.0.2"
+
+# Routes resolving through the LRP the switch is about to peer with, through
+# another LRP, through an explicit output port, and a discard route.
+check ovn-nbctl lr-route-add lr0 8.8.8.8 10.0.0.2
+check ovn-nbctl lr-route-add lr0 9.9.9.9 20.0.0.2
+check ovn-nbctl lr-route-add lr0 5.5.5.5 10.0.0.3 lr0-sw0
+check ovn-nbctl --wait=sb lr-route-add lr0 7.7.7.7 discard
+
+# Connecting the switch to a router that carries static routes is
+# incrementally processed: a switch port does not take part in resolving the
+# output port of a route.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+# The routes through the newly peered LRP still resolve ...
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_ip_routing | \
+    grep -c 'ip4.dst == 8.8.8.8/32'], [0], [1
+])
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_ip_routing | \
+    grep -c 'ip4.dst == 5.5.5.5/32'], [0], [1
+])
+# ... and the next hop's ARP-resolve flow was regenerated from the sibling VIF.
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_arp_resolve | \
+    grep 'reg0 == 10.0.0.2' | grep -c 'eth.dst = 00:00:00:00:00:01'], [0], [1
+])
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Adding a static route to the now connected router stays incremental too.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lr-route-add lr0 4.4.4.4 10.0.0.5
+check_engine_compute northd incremental
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Disconnecting the switch is incremental as well.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del sw0-lr0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_ip_routing | \
+    grep -c 'ip4.dst == 8.8.8.8/32'], [0], [1
+])
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_arp_resolve | \
+    grep -c 'reg0 == 10.0.0.2'], [1], [0
+])
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Router port incremental processing fallback with multiple routers])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lr-add lr1
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+check ovn-nbctl lrp-add lr1 lr1-sw0 00:00:00:00:ff:02 20.0.0.1/24
+
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+check_engine_compute northd incremental
+
+# Connecting the same switch to a second logical router must fall back to
+# recompute: the two routers are merged into a single logical router group,
+# which is only computed by a full recompute.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr1 lr1-sw0
+check_engine_compute northd recompute
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Deleting one of them must also fall back to recompute.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del sw0-lr1
+check_engine_compute northd recompute
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Router port incremental processing with ACLs])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+check ovn-nbctl lsp-add sw0 vif0 \
+    -- lsp-set-addresses vif0 "00:00:00:00:00:01 10.0.0.4"
+
+# Stateful, stateless and logged ACLs directly on the switch.
+check ovn-nbctl acl-add sw0 from-lport 1002 'ip4 && tcp' allow-related
+check ovn-nbctl acl-add sw0 to-lport 1002 'ip4 && tcp' allow-related
+check ovn-nbctl acl-add sw0 from-lport 1001 'ip4 && icmp4' allow-stateless
+check ovn-nbctl --log --severity=alert acl-add sw0 to-lport 1004 'ip4 && udp' drop
+
+# ... and a stateful ACL coming from a port group.
+check ovn-nbctl pg-add pg0 vif0
+check ovn-nbctl acl-add pg0 from-lport 1003 'ip4 && udp' allow-related
+check ovn-nbctl --wait=sb sync
+
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+# The skip-conntrack flows for the router port (owned by the ls_stateful
+# lflow_ref) were generated.
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_in_pre_acl | \
+    grep -c 'inport == "sw0-lr0"'], [0], [1
+])
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_out_pre_acl | \
+    grep -c 'outport == "sw0-lr0"'], [0], [1
+])
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_in_pre_lb | \
+    grep -c 'inport == "sw0-lr0"'], [0], [1
+])
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_out_pre_lb | \
+    grep -c 'outport == "sw0-lr0"'], [0], [1
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del sw0-lr0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep -c 'sw0-lr0'], [1], [0
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Router port incremental processing with switch load balancers])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+check ovn-nbctl lsp-add sw0 vif0 \
+    -- lsp-set-addresses vif0 "00:00:00:00:00:01 10.0.0.4"
+
+# A load balancer applied directly to the switch and one applied through a
+# load balancer group.
+check ovn-nbctl lb-add lb0 10.0.0.100:80 10.0.0.4:8080 tcp
+check ovn-nbctl ls-lb-add sw0 lb0
+check ovn-nbctl lb-add lb1 10.0.0.101:80 10.0.0.4:8081 tcp
+lbg=$(ovn-nbctl create load_balancer_group name=lbg0)
+check ovn-nbctl add load_balancer_group $lbg load_balancer \
+    $(fetch_column nb:load_balancer _uuid name=lb1)
+check ovn-nbctl add logical_switch sw0 load_balancer_group $lbg
+check ovn-nbctl --wait=sb sync
+
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+# The skip-conntrack flows for the router port (owned by the ls_stateful
+# lflow_ref) were generated.
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_in_pre_lb | \
+    grep -c 'inport == "sw0-lr0"'], [0], [1
+])
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep ls_out_pre_lb | \
+    grep -c 'outport == "sw0-lr0"'], [0], [1
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del sw0-lr0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep -c 'sw0-lr0'], [1], [0
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Router port incremental processing fallback with gateway_mtu])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+# A localnet port with a VLAN tag makes the L2 header size used by the
+# gateway_mtu check_pkt_larger() flow of a peer LRP 18 instead of 14 bytes.
+# That flow is owned by the router's datapath-level lflow_ref, so wiring or
+# unwiring the peer must fall back to recompute.
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lsp-add-localnet-port sw0 ln-sw0 phys
+check ovn-nbctl set Logical_Switch_Port ln-sw0 tag_request=100
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24 \
+    -- set Logical_Router_Port lr0-sw0 options:gateway_mtu=1500
+check ovn-nbctl --wait=sb sync
+
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_chk_pkt_len | \
+    grep -c 'check_pkt_larger(1514)'], [0], [1
+])
+
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+check_engine_compute northd recompute
+
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_chk_pkt_len | \
+    grep -c 'check_pkt_larger(1518)'], [0], [1
+])
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del sw0-lr0
+check_engine_compute northd recompute
+
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_chk_pkt_len | \
+    grep -c 'check_pkt_larger(1514)'], [0], [1
+])
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Router port incremental processing fallback with distributed gateway])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-sbctl chassis-add gw1 geneve 127.0.0.1
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lr-add lr0
+
+# Distributed gateway port on lr0.
+check ovn-nbctl ls-add public
+check ovn-nbctl lrp-add lr0 lr0-public 00:00:20:20:12:13 172.168.0.100/24
+check ovn-nbctl --wait=sb lsp-add-router-port public public-lr0 lr0-public
+check ovn-nbctl lsp-add-localnet-port public ln-public public
+check ovn-nbctl --wait=sb lrp-set-gateway-chassis lr0-public gw1 20
+
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+
+# Connecting a switch to a router that has a distributed gateway port must fall
+# back to recompute (l3gateway/chassisredirect SB types and GARP nat_addresses
+# depend on state outside the switch port's lflow_ref).
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+check_engine_compute northd recompute
+
+# Deleting it must also fall back to recompute.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del sw0-lr0
+check_engine_compute northd recompute
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Router port incremental processing fallback with dynamic routing])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lr-add lr0 \
+    -- set Logical_Router lr0 options:dynamic-routing=true
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+
+# Connecting a switch to a dynamic-routing router must fall back to recompute:
+# advertised/routable flows depend on state outside the switch port's
+# lflow_ref.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+check_engine_compute northd recompute
+
+# Deleting it must also fall back to recompute.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del sw0-lr0
+check_engine_compute northd recompute
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Router port incremental processing regenerates peer LRP flows])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+relay=$(ovn-nbctl create DHCP_Relay name=r1 servers=172.16.1.1)
+check ovn-nbctl set Logical_Router_Port lr0-sw0 dhcp_relay=$relay
+check ovn-nbctl --wait=sb set Logical_Switch sw0 \
+    other_config:dhcp_relay_port=sw0-lr0
+
+# The DHCP relay flows of the LRP are only generated while it has a peer.
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep -c DHCP_RELAY_RESP], [1], [0
+])
+
+# Connecting the switch must regenerate the peer LRP's flows.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_dhcp_relay_resp_chk | \
+    grep -c DHCP_RELAY_RESP], [0], [1
+])
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep lr_in_ip_input | \
+    grep -c DHCP_RELAY_RESP], [0], [1
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Disconnecting it must remove them again.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del sw0-lr0
+check_engine_compute northd incremental
+check_engine_compute lflow incremental
+
+AT_CHECK([ovn-sbctl dump-flows lr0 | grep -c DHCP_RELAY_RESP], [1], [0
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Router port incremental processing with two ports naming one LRP])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl ls-add sw1
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 p0 lr0-sw0
+
+# A second switch port naming an LRP that is already peered is a
+# misconfiguration; it falls back to recompute.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw1 p1 lr0-sw0
+check_engine_compute northd recompute
+
+# Deleting either port while the other one still names the LRP must fall back
+# to recompute as well: the LRP must stay peered with the remaining port.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del p1
+check_engine_compute northd recompute
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+check ovn-nbctl --wait=sb lsp-add-router-port sw1 p1 lr0-sw0
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del p0
+check_engine_compute northd recompute
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# With a single port naming the LRP, deleting it is incremental again.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-del p1
+check_engine_compute northd incremental
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
+AT_SETUP([Router port incremental processing moving an LRP between switches])
+AT_KEYWORDS([incremental processing])
+ovn_start
+
+for n in 0 1 2 3; do
+    check ovn-nbctl ls-add sw$n
+done
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-p 00:00:00:00:ff:01 10.0.0.1/24
+check ovn-nbctl --wait=sb lsp-add-router-port sw0 sw0-lr0 lr0-p
+
+# Move the LRP from one switch to another in a single transaction, deleting
+# the old router switch port and creating the new one.  Depending on the
+# order the two switches are handled in, northd either recomputes or
+# unwires the old port and wires the new one incrementally.  In the latter
+# case the deleted port is only freed at the end of the engine run, and
+# freeing it must not unwire the LRP from the new port.  Adding a VIF to the
+# new switch afterwards re-tracks the new router port, which used to drop
+# options:peer from the LRP.
+prev=0
+i=0
+for n in 1 2 3 0 2 1 3 0; do
+    i=$((i + 1))
+    check ovn-nbctl --wait=sb lsp-del sw$prev-lr0 \
+        -- lsp-add-router-port sw$n sw$n-lr0 lr0-p
+    AT_CHECK_UNQUOTED([ovn-sbctl get Port_Binding lr0-p options:peer], [0],
+                      [sw$n-lr0
+])
+    check ovn-nbctl --wait=sb lsp-add sw$n vif$i \
+        -- lsp-set-addresses vif$i "00:00:00:00:00:0$i 10.0.0.$((i + 1))"
+    AT_CHECK_UNQUOTED([ovn-sbctl get Port_Binding lr0-p options:peer], [0],
+                      [sw$n-lr0
+])
+    CHECK_NO_CHANGE_AFTER_RECOMPUTE
+    prev=$n
+done
+
+# The LRP is still peered with sw0-lr0, so another switch port naming it
+# must fall back to a recompute.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-nbctl --wait=sb lsp-add-router-port sw1 sw1-lr0 lr0-p
+check_engine_compute northd recompute
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+
 OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([SB Port binding incremental processing])
 ovn_start
@@ -13586,17 +14211,16 @@ check ovn-nbctl --wait=sb sync
 check_recompute_counter 0 0
 CHECK_NO_CHANGE_AFTER_RECOMPUTE
 
-# Test lsp of type router
+# Test lsp of type router.  This port has no "router-port" option, so it has no
+# peer LRP and is inert; both the NB logical switch port change and the
+# subsequent "up" change set by ovn-northd are now incrementally processed.
 check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
 check ovn-nbctl --wait=sb lsp-add ls0 rp -- lsp-set-type rp router
-
-# northd engine recomputes twice. Both the times for handling NB logical switch port
-# changes and not because of SB port binding changes.  This is because ovn-northd
-# sets the "up" to true.
-check_recompute_counter 2 2
+check_recompute_counter 0 0
 CHECK_NO_CHANGE_AFTER_RECOMPUTE
 
-# Set some options to 'rp'.  northd should only recompute once.
+# Set some options to 'rp'.  Updating a router port other than its "up" column
+# falls back to recompute (re-wiring the peer on reinit is not supported).
 check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
 check ovn-nbctl --wait=sb lsp-set-options rp foo=bar
 check_recompute_counter 1 1
