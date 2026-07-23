@@ -638,7 +638,10 @@ static inline void
 dynamic_bitmap_or(struct dynamic_bitmap *db,
                   const unsigned long *arg, size_t n)
 {
-    ovs_assert(db->capacity == n);
+    /* 'n' may be smaller than the capacity: a dynamic bitmap never shrinks,
+     * while the number of datapaths of a type, and so the length of the
+     * bitmaps built for them, can. */
+    ovs_assert(n <= db->capacity);
     bitmap_or(db->map, arg, n);
     db->n_elems = dynamic_bitmap_count1(db);
 }
