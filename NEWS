@@ -125,6 +125,10 @@ Post v26.09.0
      these will trigger a warning in ovn-northd and will be ignored.
      ovn-nbctl lr-policy-add will not allow policies with priority 0 to be
      added.
+   - Added the "ic-route-adv-cidrs" option to Logical_Router_Port.  When set
+     on a port connected to a transit switch, ovn-ic advertises through it
+     the listed CIDRs contained in a directly-connected network of the router
+     instead of that whole network.
 
 OVN v26.09.0 - xxx xx xxxx
 --------------------------
