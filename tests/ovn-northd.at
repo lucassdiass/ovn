@@ -1227,6 +1227,83 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([check stateless snat rule])
+ovn_start
+
+check ovn-sbctl chassis-add gw1 geneve 127.0.0.1
+
+dnl Gateway router.
+check ovn-nbctl lr-add GR1 -- set logical_router GR1 options:chassis=gw1
+check ovn-nbctl lrp-add GR1 GR1-ext 02:ac:10:01:00:01 172.16.1.1/24
+check ovn-nbctl lrp-add GR1 GR1-int 02:ac:10:01:00:02 10.0.0.1/24
+
+dnl Router with a distributed gateway port.
+check ovn-nbctl lr-add DR1
+check ovn-nbctl lrp-add DR1 DR1-ext 02:ac:10:02:00:01 172.16.2.1/24
+check ovn-nbctl lrp-add DR1 DR1-int 02:ac:10:02:00:02 10.0.1.1/24
+check ovn-nbctl lrp-set-gateway-chassis DR1-ext gw1
+
+check ovn-nbctl --stateless lr-nat-add GR1 snat 172.16.1.10 10.0.0.0/24
+check ovn-nbctl --stateless lr-nat-add DR1 snat 172.16.2.10 10.0.1.0/24
+check ovn-nbctl --wait=sb sync
+
+dnl Stateless snat is a one-way source rewrite without conntrack.
+ovn-sbctl dump-flows GR1 > gr1flows
+AT_CAPTURE_FILE([gr1flows])
+AT_CHECK([grep -e "lr_out_snat" gr1flows | grep 172.16.1.10 | ovn_strip_lflows], [0], [dnl
+  table=??(lr_out_snat        ), priority=25   , match=(ip && ip4.src == 10.0.0.0/24), action=(ip4.src=172.16.1.10; next;)
+])
+dnl No reverse translation for the external IP.
+AT_CHECK([grep -e "lr_in_unsnat" -e "lr_in_dnat" gr1flows | grep -c 172.16.1.10], [1], [dnl
+0
+])
+dnl Nothing on the gateway router goes to conntrack (the ECMP symmetric
+dnl reply flows only apply to packets flagged by ECMP routes).
+AT_CHECK([grep -v lr_in_ecmp_stateful_egr gr1flows | grep -c -e "ct_snat" -e "ct_dnat" -e "ct_commit" -e "ct_next" -e "ct_lb"], [1], [dnl
+0
+])
+
+ovn-sbctl dump-flows DR1 > dr1flows
+AT_CAPTURE_FILE([dr1flows])
+AT_CHECK([grep -e "lr_out_snat" dr1flows | grep 172.16.2.10 | ovn_strip_lflows], [0], [dnl
+  table=??(lr_out_snat        ), priority=153  , match=(ip && ip4.src == 10.0.1.0/24 && outport == "DR1-ext" && is_chassis_resident("cr-DR1-ext")), action=(ip4.src=172.16.2.10; next;)
+])
+AT_CHECK([grep -e "lr_in_unsnat" -e "lr_in_dnat" dr1flows | grep -c 172.16.2.10], [1], [dnl
+0
+])
+AT_CHECK([grep -v lr_in_ecmp_stateful_egr dr1flows | grep -c -e "ct_snat" -e "ct_dnat" -e "ct_commit" -e "ct_next" -e "ct_lb"], [1], [dnl
+0
+])
+
+dnl A stateful snat sharing the external IP keeps its own unSNAT flow and
+dnl brings conntrack back on the gateway router.
+check ovn-nbctl --wait=sb lr-nat-add GR1 snat 172.16.1.10 10.0.2.0/24
+ovn-sbctl dump-flows GR1 > gr1flows
+AT_CHECK([grep -e "lr_in_unsnat" -e "lr_out_snat" -e "lr_out_undnat" gr1flows | grep -e 172.16.1.10 -e ct_dnat | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_unsnat       ), priority=90   , match=(ip && ip4.dst == 172.16.1.10), action=(ct_snat;)
+  table=??(lr_out_snat        ), priority=25   , match=(ip && ip4.src == 10.0.0.0/24), action=(ip4.src=172.16.1.10; next;)
+  table=??(lr_out_snat        ), priority=25   , match=(ip && ip4.src == 10.0.2.0/24 && (!ct.trk || !ct.rpl)), action=(ct_snat(172.16.1.10);)
+  table=??(lr_out_undnat      ), priority=50   , match=(ip), action=(flags.loopback = 1; ct_dnat;)
+])
+
+dnl IPv6.
+check ovn-nbctl lr-nat-del GR1
+check ovn-nbctl lrp-del GR1-ext -- lrp-add GR1 GR1-ext 02:ac:10:01:00:01 172.16.1.1/24 fd01::1/64
+check ovn-nbctl lrp-del GR1-int -- lrp-add GR1 GR1-int 02:ac:10:01:00:02 10.0.0.1/24 fd11::1/64
+check ovn-nbctl --wait=sb --stateless lr-nat-add GR1 snat fd01::10 fd11::/64
+ovn-sbctl dump-flows GR1 > gr1flows
+AT_CHECK([grep -e "lr_out_snat" gr1flows | grep fd01::10 | ovn_strip_lflows], [0], [dnl
+  table=??(lr_out_snat        ), priority=65   , match=(ip && ip6.src == fd11::/64), action=(ip6.src=fd01::10; next;)
+])
+AT_CHECK([grep -v lr_in_ecmp_stateful_egr gr1flows | grep -c -e "ct_snat" -e "ct_dnat" -e "ct_commit" -e "ct_next" -e "ct_lb"], [1], [dnl
+0
+])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([check portrange dnat, snat and dnat_and_snat rules])
 ovn_start
 

@@ -27,6 +27,12 @@ Post v26.09.0
      DNS replies from OVN's native DNS resolver configurable per row.
    - Removed implementations of the commit_ecmp_nh, chk_ecmp_nh, and
      chk_ecmp_nh_mac actions from the code.
+   - Added support for stateless "snat" NAT rules (options:stateless=true,
+     "ovn-nbctl --stateless lr-nat-add ... snat ...").  These perform a
+     one-way N:1 source rewrite without connection tracking; replies are
+     not translated back.  Gateway routers whose NAT rules are all
+     stateless and that have no load balancers no longer send traffic
+     through conntrack.
    - Mark tunnel ports as transient (other_config:transient=true) when the
      local chassis is a member of an HA chassis group.
      Systems which invoke ovs-ctl --delete-transient-ports during OVS startup

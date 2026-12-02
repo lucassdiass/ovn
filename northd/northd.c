@@ -14410,6 +14410,18 @@ lrouter_dnat_and_snat_is_stateless(const struct ovn_nat *nat)
            nat->type == DNAT_AND_SNAT;
 }
 
+/* Returns true if 'nat' must be implemented without connection tracking.
+ * Besides stateless dnat_and_snat, this covers stateless snat, which is a
+ * one-way N:1 source rewrite: the egress source address is replaced by the
+ * external IP and nothing is done for the reverse direction, since without
+ * state there is no way to know which logical IP a reply belongs to. */
+static inline bool
+lrouter_nat_is_stateless(const struct ovn_nat *nat)
+{
+    return smap_get_bool(&nat->nb->options, "stateless", false) &&
+           (nat->type == DNAT_AND_SNAT || nat->type == SNAT);
+}
+
 #define NAT_PRIORITY_MATCH_OFFSET 300
 
 static inline uint16_t
@@ -17979,7 +17991,10 @@ build_lrouter_in_unsnat_stateless_flow(struct lflow_table *lflows,
                                        struct ovn_port *l3dgw_port,
                                        struct lflow_ref *lflow_ref)
 {
-    if (!(nat_entry->type == SNAT || nat_entry->type == DNAT_AND_SNAT)) {
+    /* Stateless snat is one-way (N:1): there is no reverse translation,
+     * so no unSNAT flow is needed.  Skipping it also avoids a conflicting
+     * flow when the external IP is shared with a stateful NAT. */
+    if (nat_entry->type != DNAT_AND_SNAT) {
         return;
     }
 
@@ -18900,7 +18915,7 @@ build_lrouter_nat_defrag_and_lb(
             continue;
         }
 
-        bool stateless = lrouter_dnat_and_snat_is_stateless(nat_entry);
+        bool stateless = lrouter_nat_is_stateless(nat_entry);
         bool is_v6 = nat_entry_is_v6(nat_entry);
         unsigned int cidr_bits = nat_entry->logical_ip_cidr_bits;
 
@@ -19140,8 +19155,12 @@ build_lrouter_nat_defrag_and_lb(
      * DNAT zone. This ensures that these flows are tracked. If the flow was
      * not committed, it would produce ongoing datapath flows with the ct.new
      * flag set. Some NICs are unable to offload these flows.
+     *
+     * 'stateful' is false when every NAT rule is stateless and there are no
+     * load balancers or force SNAT settings; in that case nothing needs to
+     * be unDNATed and traffic must not be sent to conntrack at all.
      */
-    if (od->is_gw_router && (od->nbr->n_nat || lr_stateful_rec->has_lb_vip)) {
+    if (od->is_gw_router && stateful) {
         /* Do not send ND or ICMP packets to connection tracking. */
         ovn_lflow_add(lflows, od, S_ROUTER_OUT_UNDNAT, 100,
                       "nd || nd_rs || nd_ra", "next;",

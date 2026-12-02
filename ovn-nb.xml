@@ -5793,8 +5793,27 @@ or
     </column>
 
     <column name="options" key="stateless">
-      Indicates if a dnat_and_snat rule should lead to connection
-      tracking state or not.
+      <p>
+        Indicates if a <code>dnat_and_snat</code> or <code>snat</code> rule
+        should lead to connection tracking state or not.
+      </p>
+
+      <p>
+        For a stateless <code>dnat_and_snat</code> rule the logical and
+        external IPs are mapped 1:1 in both directions.
+      </p>
+
+      <p>
+        For a stateless <code>snat</code> rule the translation is one-way:
+        the source IP of egress traffic matching <ref column="logical_ip"/>
+        (which may be a prefix) is rewritten to
+        <ref column="external_ip"/>, and traffic destined to
+        <ref column="external_ip"/> is not translated back.  This is only
+        suitable for traffic whose replies are not needed or do not return
+        through the router.  On a gateway router with only stateless NAT
+        rules and no load balancers, traffic is not sent to the connection
+        tracker at all.
+      </p>
     </column>
 
     <column name="options" key="stateless_icmp_helper"

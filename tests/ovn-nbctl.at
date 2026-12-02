@@ -848,11 +848,16 @@ check_row_count nb:NAT 2 options:stateless=true
 AT_CHECK([ovn-nbctl lr-nat-del lr0 dnat_and_snat fd21::1])
 
 AT_CHECK([ovn-nbctl --stateless lr-nat-add lr0 dnat 40.0.0.2 192.168.1.4], [1], [],
-[ovn-nbctl: stateless is not applicable to dnat or snat types
+[ovn-nbctl: stateless is not applicable to dnat type
 ])
 AT_CHECK([ovn-nbctl --stateless lr-nat-add lr0 snat 40.0.0.2 192.168.1.4], [1], [],
-[ovn-nbctl: stateless is not applicable to dnat or snat types
+[ovn-nbctl: 40.0.0.2, 192.168.1.4: External ip cannot be shared across stateless and stateful NATs
 ])
+
+dnl Stateless snat is allowed (one-way N:1 source rewrite).
+AT_CHECK([ovn-nbctl --stateless lr-nat-add lr0 snat 40.0.0.9 192.168.2.0/24])
+check_row_count nb:NAT 1 type=snat options:stateless=true
+AT_CHECK([ovn-nbctl lr-nat-del lr0 snat 192.168.2.0/24])
 AT_CHECK([ovn-nbctl lr-nat-add lr0 snat 40.0.0.2 192.168.1.5], [1], [],
 [ovn-nbctl: 40.0.0.2, 192.168.1.5: External ip cannot be shared across stateless and stateful NATs
 ])

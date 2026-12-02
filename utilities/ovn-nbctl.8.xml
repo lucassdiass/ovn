@@ -1458,11 +1458,15 @@
         </p>
         <p>
           When <code>--stateless</code> is specified then it implies that
-          we will be not use connection tracker, i.e internal ip and external
-          ip are 1:1 mapped. This implies that <code>--stateless</code> is
-          applicable only to dnat_and_snat type NAT rules.
-          An external ip with <code>--stateless</code> NAT cannot be shared
-          with any other NAT rule.
+          we will be not use connection tracker.  For dnat_and_snat type NAT
+          rules this means that internal ip and external ip are 1:1 mapped.
+          For snat type NAT rules this means a one-way N:1 source rewrite:
+          the source of egress traffic from <var>logical_ip</var> is replaced
+          by <var>external_ip</var>, and no reverse translation is done for
+          traffic sent to <var>external_ip</var>.  <code>--stateless</code> is
+          not applicable to dnat type NAT rules.
+          An external ip with a <code>--stateless</code> dnat_and_snat NAT
+          cannot be shared with any other NAT rule.
         </p>
 
         <p>

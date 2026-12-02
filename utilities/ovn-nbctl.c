@@ -5789,8 +5789,8 @@ nbctl_lr_nat_add(struct ctl_context *ctx)
     bool may_exist = shash_find(&ctx->options, "--may-exist") != NULL;
     bool stateless = shash_find(&ctx->options, "--stateless") != NULL;
 
-    if (strcmp(nat_type, "dnat_and_snat") && stateless) {
-        ctl_error(ctx, "stateless is not applicable to dnat or snat types");
+    if (!strcmp(nat_type, "dnat") && stateless) {
+        ctl_error(ctx, "stateless is not applicable to dnat type");
         goto cleanup;
     }
 
