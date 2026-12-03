@@ -386,6 +386,12 @@ build_nat_route_for_port(const struct ovn_port *advertising_op,
             continue;
         }
 
+        /* A template external IP has a different value on every chassis
+         * and is not known to northd, so it cannot be advertised. */
+        if (nat->is_template) {
+            continue;
+        }
+
         if (!smap_get_bool(&nat->nb->options,
                            "dynamic-routing-advertise", true)) {
             continue;

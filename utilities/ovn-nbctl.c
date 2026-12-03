@@ -14,6 +14,7 @@
 
 #include <config.h>
 
+#include <ctype.h>
 #include <getopt.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -5668,6 +5669,22 @@ nbctl_pre_lr_nat_add(struct ctl_context *ctx)
                          &nbrec_logical_router_port_col_ha_chassis_group);
 }
 
+/* Returns true if 'name' is a valid template variable name, i.e., an
+ * identifier as accepted by the OVN lexer. */
+static bool
+nat_template_name_is_valid(const char *name)
+{
+    if (!isalpha((unsigned char) name[0]) && name[0] != '_') {
+        return false;
+    }
+    for (const char *p = name + 1; *p; p++) {
+        if (!isalnum((unsigned char) *p) && *p != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void
 nbctl_lr_nat_add(struct ctl_context *ctx)
 {
@@ -5695,10 +5712,27 @@ nbctl_lr_nat_add(struct ctl_context *ctx)
 
     bool is_v6 = false;
 
-    new_external_ip = normalize_ipv4_addr_str(external_ip);
-    if (!new_external_ip) {
-        new_external_ip = normalize_ipv6_addr_str(external_ip);
-        is_v6 = true;
+    if (external_ip[0] == '^') {
+        /* Template external IP ("^NAME"), expanded by each ovn-controller
+         * from its Chassis_Template_Var or local template variables. */
+        if (strcmp(nat_type, "snat")) {
+            ctl_error(ctx, "%s: template external IP is only supported for "
+                      "snat type.", external_ip);
+            return;
+        }
+        if (!nat_template_name_is_valid(external_ip + 1)) {
+            ctl_error(ctx, "%s: Not a valid template variable name.",
+                      external_ip);
+            return;
+        }
+        new_external_ip = xstrdup(external_ip);
+        is_v6 = strchr(logical_ip, ':') != NULL;
+    } else {
+        new_external_ip = normalize_ipv4_addr_str(external_ip);
+        if (!new_external_ip) {
+            new_external_ip = normalize_ipv6_addr_str(external_ip);
+            is_v6 = true;
+        }
     }
     if (!new_external_ip) {
         ctl_error(ctx, "%s: Not a valid IPv4 or IPv6 address.",
@@ -5789,6 +5823,11 @@ nbctl_lr_nat_add(struct ctl_context *ctx)
     bool may_exist = shash_find(&ctx->options, "--may-exist") != NULL;
     bool stateless = shash_find(&ctx->options, "--stateless") != NULL;
 
+    if (stateless && new_external_ip[0] == '^') {
+        ctl_error(ctx, "stateless is not applicable to template external IP");
+        goto cleanup;
+    }
+
     if (strcmp(nat_type, "dnat_and_snat") && stateless) {
         ctl_error(ctx, "stateless is not applicable to dnat or snat types");
         goto cleanup;
@@ -5840,7 +5879,8 @@ nbctl_lr_nat_add(struct ctl_context *ctx)
             const struct nbrec_logical_router_port *lrp = lr->ports[i];
             if (lrp->ha_chassis_group || lrp->n_gateway_chassis) {
                 num_l3dgw_ports++;
-                if (ip_in_lrp_networks(lrp, new_external_ip)) {
+                if (new_external_ip[0] != '^'
+                    && ip_in_lrp_networks(lrp, new_external_ip)) {
                     dgw_port = lrp;
                 }
             }
@@ -5874,7 +5914,9 @@ nbctl_lr_nat_add(struct ctl_context *ctx)
         char *old_external_ip;
         char *old_logical_ip;
         bool should_return = false;
-        old_external_ip = normalize_prefix_str(nat->external_ip);
+        old_external_ip = nat->external_ip[0] == '^'
+                          ? xstrdup(nat->external_ip)
+                          : normalize_prefix_str(nat->external_ip);
         if (!old_external_ip) {
             continue;
         }
@@ -5887,7 +5929,7 @@ nbctl_lr_nat_add(struct ctl_context *ctx)
         if (!strcmp(nat_type, nat->type)
             && (num_l3dgw_ports <= 1
                 || (nat->gateway_port && nat->gateway_port == dgw_port)
-                || (!nat->gateway_port
+                || (!nat->gateway_port && old_external_ip[0] != '^'
                     && ip_in_lrp_networks(dgw_port, old_external_ip)))) {
             if (!strcmp(is_snat ? new_logical_ip : new_external_ip,
                         is_snat ? old_logical_ip : old_external_ip)) {

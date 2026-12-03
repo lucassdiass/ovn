@@ -1,5 +1,17 @@
 Post v26.09.0
 --------------
+   - Added support for template variables (e.g. "^SNAT_IP") as the
+     external_ip of stateful "snat" NAT rules, so that every chassis can use
+     its own SNAT external IP.
+   - Added "external_ids:ovn-local-template-var-NAME" ovn-controller
+     options to define template variables locally, on top of the
+     Chassis_Template_Var ones.  This allows the nodes of a replicated
+     gateway to use a different SNAT external IP each and support stateful
+     SNAT.
+   - Added "external_ids:ovn-snat-port-range" ovn-controller option, the
+     source port range used by stateful SNAT rules without
+     external_port_range.  Nodes of a replicated gateway can use disjoint
+     ranges to share a single SNAT external IP.
    - Incremental processing commands in ovn-appctl can select an engine
      by name with --engine=NAME. Use inc-engine/list-engines to discover
      names.

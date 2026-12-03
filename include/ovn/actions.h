@@ -1006,6 +1006,10 @@ struct ovnact_encode_params {
                                   * to resubmit. */
     uint32_t ct_state_save_table; /* OpenFlow table for saving ct_state to
                                    * register. */
+    /* Source port range used by stateful SNAT to an IP address that has no
+     * port range of its own, e.g. 'ct_snat(IP)'.  Both 0 if unset. */
+    uint16_t snat_port_min;
+    uint16_t snat_port_max;
 };
 
 void ovnacts_encode(const struct ovnact[], size_t ovnacts_len,

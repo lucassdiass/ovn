@@ -55,6 +55,14 @@ struct ovn_nat {
                                   * distributed. */
     bool is_valid; /* True if the configuration of this entry is valid. */
     enum ovn_nat_type type;
+
+    /* True if NB.NAT.external_ip is a template variable reference ("^NAME")
+     * rather than an IP address.  The template is expanded by each
+     * ovn-controller, so every chassis can use a different external IP.
+     * Only supported for SNAT.  'ext_addrs' is empty in that case and the
+     * address family is taken from NB.NAT.logical_ip ('template_is_v6'). */
+    bool is_template;
+    bool template_is_v6;
 };
 
 /* Stores the list of SNAT entries referencing a unique SNAT IP address.
@@ -130,6 +138,9 @@ enum engine_input_handler_result lr_nat_northd_handler(
 static inline bool
 nat_entry_is_v6(const struct ovn_nat *nat_entry)
 {
+    if (nat_entry->is_template) {
+        return nat_entry->template_is_v6;
+    }
     return nat_entry->ext_addrs.n_ipv6_addrs > 0;
 }
 

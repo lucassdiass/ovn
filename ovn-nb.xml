@@ -5625,7 +5625,26 @@ or
     </column>
 
     <column name="external_ip">
-      An IPv4 address.
+      <p>
+        An IPv4 or IPv6 address.
+      </p>
+
+      <p>
+        For <code>snat</code> rules that are not stateless, this can also be
+        a template variable reference, e.g., <code>^SNAT_IP</code>.  The
+        variable is expanded by every <code>ovn-controller</code> from the
+        <ref table="Chassis_Template_Var"/> table or from its local
+        <code>external_ids:ovn-local-template-var-NAME</code> keys (see
+        <code>ovn-controller</code>(8)), so each gateway chassis, or each
+        node of a replicated gateway, can use its own external IP.  The
+        address family is taken from <ref column="logical_ip"/>.  Since the
+        value is not known to <code>ovn-northd</code>, no ARP/ND responder
+        flows are built for it and it is never advertised by dynamic
+        routing: the address must be routed to the chassis using it by
+        other means, e.g., a static route or a BGP announcement configured
+        on that chassis.  Chassis that do not define the variable do not
+        install the flows of the rule.
+      </p>
     </column>
 
     <column name="external_mac">

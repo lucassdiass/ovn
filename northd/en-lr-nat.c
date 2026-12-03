@@ -449,6 +449,9 @@ lr_nat_record_init(struct lr_nat_record *lrnat_rec,
         nat_entry->nb = nat;
         nat_entry->is_router_ip = false;
         nat_entry->is_valid = true;
+        nat_entry->is_template = false;
+        nat_entry->template_is_v6 = false;
+        memset(&nat_entry->ext_addrs, 0, sizeof nat_entry->ext_addrs);
 
         if (!strcmp(nat->type, "snat")) {
             nat_entry->type = SNAT;
@@ -458,7 +461,23 @@ lr_nat_record_init(struct lr_nat_record *lrnat_rec,
             nat_entry->type = DNAT;
         }
 
-        if (!extract_ip_addresses(nat->external_ip, &nat_entry->ext_addrs)) {
+        if (nat->external_ip[0] == '^') {
+            /* Template external IP, expanded per chassis. */
+            if (nat_entry->type != SNAT
+                || smap_get_bool(&nat->options, "stateless", false)) {
+                static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
+
+                VLOG_WARN_RL(&rl, "Template external_ip %s in nat "
+                                  "configuration for router %s is only "
+                                  "supported for stateful snat",
+                             nat->external_ip, od->nbr->name);
+                nat_entry->is_valid = false;
+                continue;
+            }
+            nat_entry->is_template = true;
+            nat_entry->template_is_v6 = strchr(nat->logical_ip, ':') != NULL;
+        } else if (!extract_ip_addresses(nat->external_ip,
+                                         &nat_entry->ext_addrs)) {
             static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
 
             VLOG_WARN_RL(&rl, "Failed to extract ip address %s "
@@ -477,7 +496,8 @@ lr_nat_record_init(struct lr_nat_record *lrnat_rec,
             continue;
         }
 
-        if (!lr_nat_entry_ext_addrs_valid(nat_entry)) {
+        if (!nat_entry->is_template
+            && !lr_nat_entry_ext_addrs_valid(nat_entry)) {
             static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
 
             VLOG_WARN_RL(&rl, "Invalid ip address %s in nat configuration "
@@ -509,8 +529,13 @@ lr_nat_record_init(struct lr_nat_record *lrnat_rec,
             continue;
         }
 
-        /* If this is a SNAT rule add the IP to the set of unique SNAT IPs. */
-        if (!strcmp(nat->type, "snat")) {
+        /* If this is a SNAT rule add the IP to the set of unique SNAT IPs.
+         * Template SNAT IPs are not known to northd, so they are left out:
+         * no ARP/ND responder flows are built for them and they are
+         * expected to be routed to the gateway chassis. */
+        if (nat_entry->is_template) {
+            /* Nothing to do. */
+        } else if (!strcmp(nat->type, "snat")) {
             if (sset_contains(&od->router_ips, nat->external_ip)) {
                 nat_entry->is_router_ip = true;
             }

@@ -491,6 +491,53 @@
         vni1-IPv6,IPv4,IPv6</code>, where if no VNI value is specified,
         OVN will use the provided IP as default IP.
       </dd>
+
+      <dt><code>external_ids:ovn-local-template-var-<var>name</var></code></dt>
+      <dd>
+        <p>
+          Defines the template variable <var>name</var> locally, e.g.,
+          <code>ovn-local-template-var-SNAT_IP=172.16.1.11</code>.  Every
+          such key defines one variable.  They are merged with the
+          variables of this chassis in the
+          Southbound <code>Chassis_Template_Var</code> table, and take
+          precedence over them.  The values are local to this
+          <code>ovn-controller</code> and are not written to the Southbound
+          database.
+        </p>
+
+        <p>
+          This is mainly useful on a replicated gateway, whose nodes share
+          a single chassis name, and therefore the same
+          <code>Chassis_Template_Var</code> row, but need different values,
+          for example a different SNAT external IP per node (see the
+          <code>external_ip</code> column of the Northbound
+          <code>NAT</code> table).
+        </p>
+      </dd>
+
+      <dt><code>external_ids:ovn-snat-port-range</code></dt>
+      <dd>
+        <p>
+          A source port range <code><var>min</var>-<var>max</var></code>,
+          e.g., <code>4096-8191</code>, that this <code>ovn-controller</code>
+          uses for stateful SNAT to an IP address without a port range of its
+          own: <code>snat</code> NAT rules without
+          <code>external_port_range</code>, as well as load balancer and
+          router force SNAT.  The translated TCP and UDP source ports are then
+          chosen in this range.  By default no range is used and conntrack
+          chooses any source port.
+        </p>
+
+        <p>
+          This is mainly useful on a replicated gateway: when every node uses
+          a different, non-overlapping range, all the nodes can share a single
+          SNAT external IP, because the destination port of a reply identifies
+          the node that holds the conntrack entry of its connection.  Replies
+          that reach another node must be forwarded to that node by the
+          physical network, for example with flows on the provider bridge.
+          ICMP and other protocols without ports are not covered.
+        </p>
+      </dd>
     </dl>
 
     <p>

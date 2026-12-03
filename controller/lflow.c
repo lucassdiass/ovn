@@ -950,6 +950,8 @@ add_matches_to_flow_table(const struct sbrec_logical_flow *lflow,
         .evpn_arp_ptable = OFTABLE_EVPN_ARP_LOOKUP,
         .ctrl_meter_id = ctrl_meter_id,
         .common_nat_ct_zone = get_common_nat_zone(ldp),
+        .snat_port_min = l_ctx_in->snat_port_min,
+        .snat_port_max = l_ctx_in->snat_port_max,
     };
     ovnacts_encode(ovnacts->data, ovnacts->size, &ep, &ofpacts);
 

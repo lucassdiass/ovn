@@ -153,7 +153,9 @@ processes the packet is therefore not supported on a replicated gateway:
 
 * load balancers,
 * stateful NAT, that is ``snat`` and ``dnat_and_snat`` (unless configured as
-  stateless), and NAT with ``ct-commit-all`` enabled,
+  stateless, or, for ``snat``, with a different external IP per node as
+  described in ``Stateful SNAT with a per-node external IP`` below), and NAT
+  with ``ct-commit-all`` enabled,
 * stateful ACLs, and anything else that relies on conntrack, for example
   load balancer hairpinning or ECMP routes with
   ``options:ecmp_symmetric_reply`` set.
@@ -161,6 +163,87 @@ processes the packet is therefore not supported on a replicated gateway:
 Only stateless forwarding, e.g. plain routing and switching, stateless NAT and
 stateless ACLs, behaves correctly, because every packet can be handled
 independently by any node of the group.
+
+Stateful SNAT with a per-node external IP
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Many logical IPs behind a single external IP (N:1 ``snat``) cannot be
+stateless: without connection state there is no way to know which logical IP
+a reply belongs to.  It can still be used on a replicated gateway if every
+node uses its own external IP, so that replies are always routed back to the
+node that holds the conntrack entry of the connection:
+
+* The ``snat`` rule uses a template variable as external IP::
+
+      $ ovn-nbctl lr-nat-add lr0 snat ^SNAT_IP 10.0.0.0/24
+
+* Every node defines its own value locally.  Local template variables take
+  precedence over ``Chassis_Template_Var``, which is shared by all the nodes
+  since they use the same chassis name::
+
+      # gateway node 1
+      $ ovs-vsctl set open . \
+            external-ids:ovn-local-template-var-SNAT_IP=172.16.1.11
+      # gateway node 2
+      $ ovs-vsctl set open . \
+            external-ids:ovn-local-template-var-SNAT_IP=172.16.1.12
+
+* Every node announces only its own external IP to the physical network,
+  e.g., as a /32 route via BGP from a routing daemon configured on that
+  node.  OVN does not build ARP responder flows for template external IPs and
+  does not advertise them with dynamic routing.
+
+The traffic of a connection leaving the replicated gateway always goes
+through the same node, as long as the underlay hashes it consistently: the
+source port of the tunnel is derived from a hash of the inner packet.  The
+replies are routed to that node because its external IP is only announced by
+it.
+
+When a node fails, only the connections that were translated by that node are
+lost; new connections are immediately handled by the remaining nodes, without
+any failover in the OVN databases.  The underlay must use resilient ECMP
+hashing, otherwise a change in the set of nodes moves connections of the
+surviving nodes to a node that has no state for them, and with a different
+external IP.
+
+Stateful SNAT with a shared external IP
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+All the nodes can also share a single SNAT external IP, keeping a plain
+``snat`` rule in the Northbound database, if every node translates to its own
+block of source ports.  The destination port of a reply then identifies the
+node that holds the conntrack entry of its connection:
+
+* The ``snat`` rule is the usual one::
+
+      $ ovn-nbctl lr-nat-add lr0 snat 172.16.1.200 10.0.0.0/24
+
+* Every node uses a different, non-overlapping source port range for SNAT
+  rules that have no ``external_port_range``::
+
+      # gateway node 1
+      $ ovs-vsctl set open . external-ids:ovn-snat-port-range=4096-8191
+      # gateway node 2
+      $ ovs-vsctl set open . external-ids:ovn-snat-port-range=8192-12287
+
+* The physical network may deliver a reply to any node, so every node
+  forwards the replies to the external IP whose destination port belongs to
+  another node's range to that node, e.g., with OpenFlow flows on its
+  provider bridge that match the destination port with a mask and output to
+  a tunnel to the owner; the owner sends what it receives on that tunnel to
+  the localnet patch port.  Aligned power of two ranges need a single flow
+  per node and protocol::
+
+      # on gateway node 1, the range of node 2 is 0x2000/0xf000
+      $ ovs-ofctl add-flow br-ex "priority=200,in_port=eth2,tcp,\
+            nw_dst=172.16.1.200,tp_dst=0x2000/0xf000,actions=output:vx-gw2"
+      $ ovs-ofctl add-flow br-ex "priority=200,in_port=vx-gw2,\
+            actions=output:patch-ln-public-to-br-int"
+
+The traffic of a connection must keep going through the same node, which the
+underlay ensures by hashing the outer headers of the tunnel packets, as in
+the previous section.  Protocols without ports, such as ICMP, are not
+partitioned and their replies cannot be forwarded to the right node.
 
 Example
 -------

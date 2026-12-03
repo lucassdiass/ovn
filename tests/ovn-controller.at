@@ -2923,6 +2923,170 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - Local template vars from OVS external_ids])
+AT_KEYWORDS([templates snat])
+ovn_start
+
+net_add n1
+sim_add hv
+as hv
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+m4_define([GET_LOCAL_TEMPLATE_VARS],
+    [ovn-appctl debug/dump-local-template-vars | grep -v 'Local template vars'])
+
+dnl Gateway router on 'hv' with a per-chassis SNAT external IP.
+check ovn-nbctl lr-add gr -- set Logical_Router gr options:chassis=hv
+check ovn-nbctl lrp-add gr gr-int 00:00:00:00:01:01 10.0.0.1/24
+check ovn-nbctl lrp-add gr gr-ext 00:00:00:00:02:01 172.16.1.1/24
+check ovn-nbctl ls-add sw
+check ovn-nbctl lsp-add-router-port sw sw-gr gr-int
+check ovn-nbctl lr-nat-add gr snat ^SNAT_IP 10.0.0.0/24
+AT_CHECK([ovn-nbctl --wait=hv create Chassis_Template_Var chassis="hv"], [0], [ignore])
+
+dnl Undefined template: no SNAT flows.
+AT_CHECK([ovs-ofctl dump-flows br-int | grep -c "nat(src=[[0-9.]]*)"], [1], [dnl
+0
+])
+
+dnl SB value only.
+check ovn-nbctl --wait=hv set Chassis_Template_Var hv variables:SNAT_IP=172.16.1.10
+AT_CHECK([GET_LOCAL_TEMPLATE_VARS], [0], [dnl
+name: 'SNAT_IP' value: '172.16.1.10'
+])
+OVS_WAIT_UNTIL([ovs-ofctl dump-flows br-int | grep -q "nat(src=172.16.1.10)"])
+
+dnl Local values take precedence over the SB ones and can add new vars.
+check ovs-vsctl set open . \
+    external_ids:ovn-local-template-var-SNAT_IP=172.16.1.11 \
+    external_ids:ovn-local-template-var-OTHER="10.0.0.2:80,10.0.0.3:80"
+OVS_WAIT_UNTIL([test "$(GET_LOCAL_TEMPLATE_VARS)" = "\
+name: 'OTHER' value: '10.0.0.2:80,10.0.0.3:80'
+name: 'SNAT_IP' value: '172.16.1.11'"])
+OVS_WAIT_UNTIL([ovs-ofctl dump-flows br-int | grep -q "nat(src=172.16.1.11)"])
+AT_CHECK([ovs-ofctl dump-flows br-int | grep -c "nat(src=172.16.1.10)"], [1], [dnl
+0
+])
+
+dnl SB updates of an overridden var don't change the local value.
+check ovn-nbctl --wait=hv set Chassis_Template_Var hv variables:SNAT_IP=172.16.1.12
+AT_CHECK([GET_LOCAL_TEMPLATE_VARS], [0], [dnl
+name: 'OTHER' value: '10.0.0.2:80,10.0.0.3:80'
+name: 'SNAT_IP' value: '172.16.1.11'
+])
+
+dnl SB updates of other vars are still applied.
+check ovn-nbctl --wait=hv set Chassis_Template_Var hv variables:FOO=bar
+AT_CHECK([GET_LOCAL_TEMPLATE_VARS], [0], [dnl
+name: 'FOO' value: 'bar'
+name: 'OTHER' value: '10.0.0.2:80,10.0.0.3:80'
+name: 'SNAT_IP' value: '172.16.1.11'
+])
+
+dnl Entries with an empty name or value are ignored.
+check ovs-vsctl remove open . external_ids ovn-local-template-var-OTHER \
+    -- set open . external_ids:ovn-local-template-var-="x" \
+    -- set open . external_ids:ovn-local-template-var-EMPTY='""'
+OVS_WAIT_UNTIL([test "$(GET_LOCAL_TEMPLATE_VARS)" = "\
+name: 'FOO' value: 'bar'
+name: 'SNAT_IP' value: '172.16.1.11'"])
+
+dnl Removing the local override falls back to the SB value.
+check ovs-vsctl remove open . external_ids ovn-local-template-var-SNAT_IP
+OVS_WAIT_UNTIL([ovs-ofctl dump-flows br-int | grep -q "nat(src=172.16.1.12)"])
+AT_CHECK([GET_LOCAL_TEMPLATE_VARS], [0], [dnl
+name: 'FOO' value: 'bar'
+name: 'SNAT_IP' value: '172.16.1.12'
+])
+
+OVN_CLEANUP([hv
+/error parsing.*\^/d
+/Ignoring local template variable with empty/d])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - SNAT port range from OVS external_ids])
+AT_KEYWORDS([snat])
+ovn_start
+
+net_add n1
+sim_add hv
+as hv
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+m4_define([SNAT_ACTIONS],
+    [ovs-ofctl dump-flows br-int | grep -oE "nat.src=@<:@0-9.:,a-z-@:>@+" | cut -d= -f2 | sort -u])
+
+dnl Gateway router on 'hv' with one SNAT rule without and one with
+dnl external_port_range, and a DNAT rule.
+check ovn-nbctl lr-add gr -- set Logical_Router gr options:chassis=hv
+check ovn-nbctl lrp-add gr gr-int 00:00:00:00:01:01 10.0.0.1/16
+check ovn-nbctl lrp-add gr gr-ext 00:00:00:00:02:01 172.16.1.1/24
+check ovn-nbctl ls-add sw
+check ovn-nbctl lsp-add-router-port sw sw-gr gr-int
+check ovn-nbctl lr-nat-add gr snat 172.16.1.20 10.0.0.0/24
+check ovn-nbctl --portrange lr-nat-add gr snat 172.16.1.21 10.0.1.0/24 \
+    30000-30100
+check ovn-nbctl lr-nat-add gr dnat 172.16.1.22 10.0.0.22
+check ovn-nbctl --wait=hv sync
+
+AT_CHECK([SNAT_ACTIONS], [0], [dnl
+172.16.1.20
+172.16.1.21:30000-30100,random
+])
+AT_CHECK([ovs-ofctl dump-flows br-int | grep -c "nat.dst=10.0.0.22."],
+         [0], [ignore])
+
+dnl The local range applies to SNAT to an IP without a range of its own,
+dnl and not to DNAT.
+check ovs-vsctl set open . external_ids:ovn-snat-port-range=4096-8191
+OVS_WAIT_UNTIL_EQUAL([SNAT_ACTIONS], [dnl
+172.16.1.20:4096-8191,random
+172.16.1.21:30000-30100,random])
+AT_CHECK([ovs-ofctl dump-flows br-int | grep "nat.dst=" | grep -c 4096],
+         [1], [dnl
+0
+])
+
+dnl The chassis specific key takes precedence.
+check ovs-vsctl set open . external_ids:ovn-snat-port-range-hv=8192-12287
+OVS_WAIT_UNTIL_EQUAL([SNAT_ACTIONS], [dnl
+172.16.1.20:8192-12287,random
+172.16.1.21:30000-30100,random])
+check ovs-vsctl remove open . external_ids ovn-snat-port-range-hv
+OVS_WAIT_UNTIL_EQUAL([SNAT_ACTIONS], [dnl
+172.16.1.20:4096-8191,random
+172.16.1.21:30000-30100,random])
+
+dnl Invalid ranges are ignored.
+for range in 0-100 200-100 1-65536 100-200x foo; do
+    check ovs-vsctl set open . external_ids:ovn-snat-port-range=$range
+    OVS_WAIT_UNTIL_EQUAL([SNAT_ACTIONS], [dnl
+172.16.1.20
+172.16.1.21:30000-30100,random])
+    OVS_WAIT_UNTIL([grep -q "Invalid ovn-snat-port-range \"$range\"" \
+                    hv/ovn-controller.log])
+done
+
+dnl Removing it restores the default.
+check ovs-vsctl set open . external_ids:ovn-snat-port-range=4096-8191
+OVS_WAIT_UNTIL_EQUAL([SNAT_ACTIONS], [dnl
+172.16.1.20:4096-8191,random
+172.16.1.21:30000-30100,random])
+check ovs-vsctl remove open . external_ids ovn-snat-port-range
+OVS_WAIT_UNTIL_EQUAL([SNAT_ACTIONS], [dnl
+172.16.1.20
+172.16.1.21:30000-30100,random])
+
+OVN_CLEANUP([hv
+/Invalid ovn-snat-port-range/d])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([ovn-controller - Requested SNAT Zone in router creation transaction])
 ovn_start
 

@@ -1466,6 +1466,14 @@
         </p>
 
         <p>
+          For snat type NAT rules, <var>external_ip</var> can also be a
+          template variable reference, e.g., <code>^SNAT_IP</code>, that is
+          expanded by each <code>ovn-controller</code>.  See the
+          <code>external_ip</code> column of the <code>NAT</code> table in
+          <code>ovn-nb</code>(5).
+        </p>
+
+        <p>
           <code>--gateway-port</code> option allows specifying the distributed
           gateway port of <var>router</var> where the NAT rule needs to be
           applied. <var>GATEWAY_PORT</var> should reference a
