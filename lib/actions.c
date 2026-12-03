@@ -1074,10 +1074,22 @@ encode_ct_nat(const struct ovnact_ct_nat *cn,
         nat->range.addr.ipv6.min = cn->ipv6;
     }
 
+    bool has_port_range = false;
     if (cn->port_range.exists) {
         nat->range.proto.min = cn->port_range.port_lo;
         nat->range.proto.max = cn->port_range.port_hi;
+        has_port_range = true;
+    } else if (cn->type == OVNACT_CT_NAT_SRC && cn->family != AF_UNSPEC
+               && ep->snat_port_min) {
+        /* Chassis-wide SNAT port range (ovn-controller option
+         * "ovn-snat-port-range"), e.g. a different slice of the port space
+         * on every node of a replicated gateway. */
+        nat->range.proto.min = ep->snat_port_min;
+        nat->range.proto.max = ep->snat_port_max;
+        has_port_range = true;
+    }
 
+    if (has_port_range) {
         /* Explicitly set the port selection algorithm to "random".  Otherwise
          * it's up to the datapath to choose how to select the port and that
          * might create unexpected behavior changes when the datapath defaults

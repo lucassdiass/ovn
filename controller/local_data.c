@@ -26,6 +26,7 @@
 
 /* OVN includes. */
 #include "encaps.h"
+#include "snat-peer.h"
 #include "ha-chassis.h"
 #include "lport.h"
 #include "lib/ovn-util.h"
@@ -461,11 +462,26 @@ local_nonvif_data_run(const struct ovsrec_bridge *br_int,
                       struct ovsdb_idl_index *sbrec_chassis_by_name,
                       struct simap *patch_ofports,
                       struct hmap *chassis_tunnels,
-                      struct flow_based_tunnel *flow_tunnels)
+                      struct flow_based_tunnel *flow_tunnels,
+                      ofp_port_t *snat_peer_ofport)
 {
+    *snat_peer_ofport = 0;
     for (int i = 0; i < br_int->n_ports; i++) {
         const struct ovsrec_port *port_rec = br_int->ports[i];
         if (!strcmp(port_rec->name, br_int->name)) {
+            continue;
+        }
+
+        if (smap_get_bool(&port_rec->external_ids, SNAT_PEER_TUNNEL_EXT_ID,
+                          false)) {
+            /* Tunnel to the SNAT peers of a replicated gateway. */
+            if (port_rec->n_interfaces == 1
+                && port_rec->interfaces[0]->n_ofport) {
+                int64_t ofport = port_rec->interfaces[0]->ofport[0];
+                if (ofport >= 1 && ofport <= ofp_to_u16(OFPP_MAX)) {
+                    *snat_peer_ofport = u16_to_ofp(ofport);
+                }
+            }
             continue;
         }
 

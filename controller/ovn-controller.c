@@ -106,6 +106,7 @@
 #include "evpn-binding.h"
 #include "evpn-fdb.h"
 #include "evpn-mac-binding-sync.h"
+#include "snat-peer.h"
 
 VLOG_DEFINE_THIS_MODULE(main);
 
@@ -2196,67 +2197,95 @@ struct ed_type_template_vars {
     struct sset updated;
 };
 
+#define LOCAL_TEMPLATE_VAR_PREFIX "ovn-local-template-var-"
+
+/* Overlays the template variables configured locally in the OVS database,
+ * one per external_ids:ovn-local-template-var-NAME=VALUE key, on top of
+ * 'local_templates'.  Local values take precedence over the ones from the
+ * SB Chassis_Template_Var table.  This allows the nodes of a replicated
+ * gateway, which share a single Chassis record, to use different values,
+ * e.g., a different SNAT external IP on every node. */
+static void
+template_vars_add_local(const struct ovsrec_open_vswitch_table *ovs_table,
+                        struct smap *local_templates)
+{
+    const struct ovsrec_open_vswitch *cfg =
+        ovsrec_open_vswitch_table_first(ovs_table);
+    if (!cfg) {
+        return;
+    }
+
+    struct smap_node *node;
+    SMAP_FOR_EACH (node, &cfg->external_ids) {
+        if (strncmp(node->key, LOCAL_TEMPLATE_VAR_PREFIX,
+                    strlen(LOCAL_TEMPLATE_VAR_PREFIX))) {
+            continue;
+        }
+        const char *name = node->key + strlen(LOCAL_TEMPLATE_VAR_PREFIX);
+        if (!name[0] || !node->value[0]) {
+            static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 1);
+            VLOG_WARN_RL(&rl, "Ignoring local template variable with empty "
+                         "name or value: external_ids:%s=\"%s\"",
+                         node->key, node->value);
+            continue;
+        }
+        smap_replace(local_templates, name, node->value);
+    }
+}
+
+/* Builds the full set of template variables for this chassis in
+ * 'local_templates': the SB Chassis_Template_Var values of 'chassis' with
+ * the locally configured ones on top. */
 static void
 template_vars_init(struct ovsdb_idl_index *tv_index_by_chassis,
                    const struct sbrec_chassis *chassis,
+                   const struct ovsrec_open_vswitch_table *ovs_table,
                    struct smap *local_templates)
 {
-    const struct sbrec_chassis_template_var *tv;
-    struct sbrec_chassis_template_var *tv_key =
-        sbrec_chassis_template_var_index_init_row(tv_index_by_chassis);
-    sbrec_chassis_template_var_index_set_chassis(tv_key, chassis->name);
+    smap_clear(local_templates);
 
-    tv = sbrec_chassis_template_var_index_find(tv_index_by_chassis, tv_key);
-    if (tv) {
-        smap_destroy(local_templates);
-        smap_clone(local_templates, &tv->variables);
+    if (chassis) {
+        const struct sbrec_chassis_template_var *tv;
+        struct sbrec_chassis_template_var *tv_key =
+            sbrec_chassis_template_var_index_init_row(tv_index_by_chassis);
+        sbrec_chassis_template_var_index_set_chassis(tv_key, chassis->name);
+
+        tv = sbrec_chassis_template_var_index_find(tv_index_by_chassis,
+                                                   tv_key);
+        if (tv) {
+            struct smap_node *node;
+            SMAP_FOR_EACH (node, &tv->variables) {
+                smap_add(local_templates, node->key, node->value);
+            }
+        }
+
+        sbrec_chassis_template_var_index_destroy_row(tv_key);
     }
 
-    sbrec_chassis_template_var_index_destroy_row(tv_key);
+    template_vars_add_local(ovs_table, local_templates);
 }
 
+/* Records in 'new', 'deleted' and 'updated' the names of the template
+ * variables that were added, removed or changed from 'old' to 'cur'. */
 static void
-template_vars_update(const struct sbrec_chassis_template_var_table *tv_table,
-                     const struct sbrec_chassis *chassis,
-                     struct smap *local_templates, struct sset *new,
-                     struct sset *deleted, struct sset *updated)
+template_vars_diff(const struct smap *old, const struct smap *cur,
+                   struct sset *new, struct sset *deleted,
+                   struct sset *updated)
 {
-    const struct sbrec_chassis_template_var *tv;
     struct smap_node *node;
-    SBREC_CHASSIS_TEMPLATE_VAR_TABLE_FOR_EACH_TRACKED (tv, tv_table) {
-        if (strcmp(tv->chassis, chassis->name)) {
-            continue;
-        }
 
-        if (sbrec_chassis_template_var_is_deleted(tv)) {
-            SMAP_FOR_EACH (node, local_templates) {
-                sset_add(deleted, node->key);
-            }
-        } else if (sbrec_chassis_template_var_is_new(tv)) {
-            ovs_assert(smap_count(local_templates) == 0);
-            SMAP_FOR_EACH (node, &tv->variables) {
-                sset_add(new, node->key);
-            }
-        } else {
-            SMAP_FOR_EACH (node, &tv->variables) {
-                struct smap_node *old = smap_get_node(local_templates,
-                                                      node->key);
-                if (old) {
-                    if (strcmp(old->value, node->value)) {
-                        sset_add(updated, node->key);
-                    }
-                } else {
-                    sset_add(new, node->key);
-                }
-            }
-            SMAP_FOR_EACH (node, local_templates) {
-                sset_add (deleted, node->key);
-            }
+    SMAP_FOR_EACH (node, cur) {
+        const char *old_value = smap_get(old, node->key);
+        if (!old_value) {
+            sset_add(new, node->key);
+        } else if (strcmp(old_value, node->value)) {
+            sset_add(updated, node->key);
         }
-
-        smap_destroy(local_templates);
-        smap_clone(local_templates, &tv->variables);
-        return;
+    }
+    SMAP_FOR_EACH (node, old) {
+        if (!smap_get(cur, node->key)) {
+            sset_add(deleted, node->key);
+        }
     }
 }
 
@@ -2292,9 +2321,8 @@ en_template_vars_run(const struct engine_context *eng_ctx OVS_UNUSED,
             engine_get_input("SB_chassis_template_var", node),
             "chassis");
 
-    smap_clear(&tv_data->local_templates);
     template_vars_init(sbrec_chassis_template_var_index_by_chassis,
-                       chassis, &tv_data->local_templates);
+                       chassis, ovs_table, &tv_data->local_templates);
     return EN_UPDATED;
 }
 
@@ -2306,8 +2334,6 @@ template_vars_sb_chassis_template_var_handler(
     struct ed_type_template_vars *tv_data = data;
     enum engine_input_handler_result result;
 
-    const struct sbrec_chassis_template_var_table *tv_table =
-        EN_OVSDB_GET(engine_get_input("SB_chassis_template_var", node));
     const struct ovsrec_open_vswitch_table *ovs_table =
         EN_OVSDB_GET(engine_get_input("OVS_open_vswitch", node));
     struct ovsdb_idl_index *sbrec_chassis_by_name =
@@ -2316,9 +2342,22 @@ template_vars_sb_chassis_template_var_handler(
     const struct sbrec_chassis *chassis =
         chassis_lookup_by_name(sbrec_chassis_by_name,
                                get_ovs_chassis_id(ovs_table));
+    struct ovsdb_idl_index *sbrec_chassis_template_var_index_by_chassis =
+        engine_ovsdb_node_get_index(
+            engine_get_input("SB_chassis_template_var", node),
+            "chassis");
 
-    template_vars_update(tv_table, chassis, &tv_data->local_templates,
-                         &tv_data->new, &tv_data->deleted, &tv_data->updated);
+    /* Rebuild the full set (SB values plus local overrides) and record
+     * what changed, so that a SB change to a variable that is overridden
+     * locally is not reported. */
+    struct smap cur_templates = SMAP_INITIALIZER(&cur_templates);
+    template_vars_init(sbrec_chassis_template_var_index_by_chassis,
+                       chassis, ovs_table, &cur_templates);
+    template_vars_diff(&tv_data->local_templates, &cur_templates,
+                       &tv_data->new, &tv_data->deleted, &tv_data->updated);
+    smap_destroy(&tv_data->local_templates);
+    smap_clone(&tv_data->local_templates, &cur_templates);
+    smap_destroy(&cur_templates);
 
     if (!sset_is_empty(&tv_data->new) || !sset_is_empty(&tv_data->deleted) ||
             !sset_is_empty(&tv_data->updated)) {
@@ -3955,6 +3994,10 @@ struct ed_type_non_vif_data {
                                  /* Array of flow-based tunnels indexed by
                                   * tunnel type. */
     bool use_flow_based_tunnels; /* Enable flow-based tunnels. */
+    struct snat_peer_config snat_peers; /* SNAT port block peers of a
+                                         * replicated gateway. */
+    ofp_port_t snat_peer_ofport;  /* Tunnel port to the SNAT peers, 0 if
+                                   * none. */
 };
 
 static void *
@@ -3966,6 +4009,7 @@ en_non_vif_data_init(struct engine_node *node OVS_UNUSED,
     hmap_init(&data->chassis_tunnels);
     flow_based_tunnels_init(data->flow_tunnels);
     data->use_flow_based_tunnels = false;
+    snat_peer_config_init(&data->snat_peers);
     return data;
 }
 
@@ -3976,6 +4020,7 @@ en_non_vif_data_cleanup(void *data OVS_UNUSED)
     simap_destroy(&ed_non_vif_data->patch_ofports);
     chassis_tunnels_destroy(&ed_non_vif_data->chassis_tunnels);
     flow_based_tunnels_destroy(ed_non_vif_data->flow_tunnels);
+    snat_peer_config_destroy(&ed_non_vif_data->snat_peers);
 }
 
 static enum engine_node_state
@@ -4015,7 +4060,11 @@ en_non_vif_data_run(const struct engine_context *eng_ctx OVS_UNUSED,
     local_nonvif_data_run(br_int, chassis, sbrec_chassis_by_name,
                           &ed_non_vif_data->patch_ofports,
                           &ed_non_vif_data->chassis_tunnels,
-                          ed_non_vif_data->flow_tunnels);
+                          ed_non_vif_data->flow_tunnels,
+                          &ed_non_vif_data->snat_peer_ofport);
+
+    snat_peer_config_read(&ed_non_vif_data->snat_peers, ovs_table,
+                          chassis_id);
 
     return EN_UPDATED;
 }
@@ -4350,6 +4399,8 @@ init_lflow_ctx(struct engine_node *node,
     l_ctx_in->collector_ids = &fo->collector_ids;
     l_ctx_in->local_lbs = &lb_data->local_lbs;
     l_ctx_in->lbinding_lports = &rt_data->lbinding_data.bindings;
+    snat_port_range_get(ovs_table, chassis_id, &l_ctx_in->snat_port_min,
+                        &l_ctx_in->snat_port_max);
 
     l_ctx_out->flow_table = &fo->flow_table;
     l_ctx_out->group_table = fo->group_table;
@@ -5128,6 +5179,8 @@ static void init_physical_ctx(struct engine_node *node,
     p_ctx->chassis_tunnels = &non_vif_data->chassis_tunnels;
     p_ctx->flow_tunnels = non_vif_data->flow_tunnels;
     p_ctx->use_flow_based_tunnels = non_vif_data->use_flow_based_tunnels;
+    p_ctx->snat_peers = &non_vif_data->snat_peers;
+    p_ctx->snat_peer_ofport = non_vif_data->snat_peer_ofport;
     p_ctx->always_tunnel = n_opts->always_tunnel;
     p_ctx->evpn_bindings = &eb_data->bindings;
     p_ctx->evpn_multicast_groups = &eb_data->multicast_groups;

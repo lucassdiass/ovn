@@ -36,6 +36,7 @@ struct sbrec_multicast_group_table;
 struct sbrec_port_binding_table;
 struct sset;
 struct local_nonvif_data;
+struct snat_peer_config;
 
 /* OVN Geneve option information.
  *
@@ -69,6 +70,8 @@ struct physical_ctx {
     struct hmap *chassis_tunnels;
     bool use_flow_based_tunnels;
     struct flow_based_tunnel *flow_tunnels;
+    const struct snat_peer_config *snat_peers;
+    ofp_port_t snat_peer_ofport;
     size_t n_encap_ips;
     const char **encap_ips;
     struct physical_debug debug;

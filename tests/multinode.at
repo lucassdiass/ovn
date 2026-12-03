@@ -6103,3 +6103,201 @@ done
 check_ns_connectivity
 
 AT_CLEANUP
+
+AT_SETUP([ovn multinode replicated gateway - shared SNAT IP with port ranges])
+
+check_fake_multinode_setup
+cleanup_multinode_resources
+
+# Two gateway nodes are deployed as one replicated gateway, as in the
+# "ovn multinode replicated gateway" test, and share a single SNAT external
+# IP.  Each node translates to its own block of source ports and forwards
+# the replies to the other node's block to it through the SNAT peer tunnel,
+# over their own underlay addresses.
+#
+#  ┌──────────────────┐   1.1.1.1/32 (pinned to one node at a time)
+#  │  ovn-chassis-1   ├──────────────┬───────────────────────────┐
+#  │  sw0p1 10.0.0.3  │              │                           │
+#  └──────────────────┘   ┌──────────┴─────────┐     ┌───────────┴────────┐
+#                         │  ovn-gw-1          │     │  ovn-gw-2          │
+#                         │  SNAT 4096-8191    ├─────┤  SNAT 8192-12287   │
+#                         │                    │ peer│                    │
+#                         └──────────┬─────────┘     └───────────┬────────┘
+#                                    │  provider network (eth2)  │ br-ex: ext0
+#  ──────────────────────────────────┴───────────────────────────┴──────────
+#                                       lr0-public 172.20.0.100, SNAT
+#                                       172.20.0.200, ext0 172.20.0.50
+#
+# The external host ext0 is on the provider bridge of ovn-gw-2, and a flow on
+# that bridge always delivers its replies to the localnet port of ovn-gw-2,
+# as if the physical network had chosen that node.  The replies to the
+# connections translated by ovn-gw-1 therefore only make it if ovn-gw-2
+# forwards them to ovn-gw-1.
+
+gw1=ovn-gw-1
+gw2=ovn-gw-2
+compute=ovn-chassis-1
+replicated_gw_name=ovn-replicated-gw
+replicated_gw_encap_ip=1.1.1.1
+lr_mac=00:11:22:00:ff:01
+ext_mac=00:00:00:00:00:50
+
+m_underlay_ip() {
+    m_as $1 ip -4 addr show eth1 | grep inet | awk '{print $2}' | cut -d'/' -f1
+}
+
+central_ip=$( (m_central_as ip -4 addr show eth1 2>/dev/null || m_central_as ip -4 addr show eth2) | grep inet | awk '{print $2}' | cut -d'/' -f1)
+gw1_ip=$(m_underlay_ip $gw1)
+gw2_ip=$(m_underlay_ip $gw2)
+
+AT_SKIP_IF([! m_as $gw2 ovs-vsctl list-ports br-ex | grep -q '^eth2$'])
+
+m_as $compute ip link del sw0p1-p
+
+for c in $gw1 $gw2; do
+    on_exit "multinode_setup_controller $c $c $(m_underlay_ip $c) $central_ip"
+    multinode_setup_controller $c $replicated_gw_name $replicated_gw_encap_ip \
+        $central_ip geneve $replicated_gw_name
+    on_exit "m_as $c ip addr del $replicated_gw_encap_ip/32 dev lo"
+    check m_as $c ip addr add $replicated_gw_encap_ip/32 dev lo
+    on_exit "m_as $c ovs-vsctl remove open . external-ids ovn-bridge-mappings"
+    check m_as $c ovs-vsctl set open . external-ids:ovn-bridge-mappings=public:br-ex
+done
+
+m_wait_row_count Chassis 1 name=$replicated_gw_name
+
+on_exit "m_as $compute ip route del $replicated_gw_encap_ip/32"
+pin_forward_path() {
+    check m_as $compute ip route replace $replicated_gw_encap_ip/32 \
+        via $1 dev eth1
+}
+pin_forward_path $gw1_ip
+
+check multinode_nbctl ls-add sw0
+check multinode_nbctl lsp-add sw0 sw0-port1
+check multinode_nbctl lsp-set-addresses sw0-port1 "50:54:00:00:00:03 10.0.0.3"
+
+check multinode_nbctl lr-add lr0
+check multinode_nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+check multinode_nbctl lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+
+check multinode_nbctl ls-add public
+check multinode_nbctl lsp-add-localnet-port public ln-public public
+check multinode_nbctl lrp-add lr0 lr0-public $lr_mac 172.20.0.100/24
+check multinode_nbctl lsp-add-router-port public public-lr0 lr0-public
+check multinode_nbctl lrp-set-gateway-chassis lr0-public $replicated_gw_name 10
+check multinode_nbctl lr-nat-add lr0 snat 172.20.0.200 10.0.0.0/24
+check multinode_nbctl static-mac-binding-add lr0-public 172.20.0.50 $ext_mac
+
+m_as $compute /data/create_fake_vm.sh sw0-port1 sw0p1 50:54:00:00:00:03 1342 10.0.0.3 24 10.0.0.1 1000::3/64 1000::a
+
+# External host on the provider bridge of ovn-gw-2.
+m_add_internal_port $gw2 ext0 br-ex ext0 172.20.0.50/24
+check m_as $gw2 ip netns exec ext0 ip link set ext0 address $ext_mac
+check m_as $gw2 ip netns exec ext0 ip neigh replace 172.20.0.200 lladdr $lr_mac dev ext0
+# The connections that time out on purpose below must not leave SYN-ACK
+# retransmissions behind (for up to a minute by default): they would go
+# through the peer tunnel while the test expects no forwarding.
+check m_as $gw2 ip netns exec ext0 sysctl -q -w net.ipv4.tcp_synack_retries=0
+M_NS_DAEMONIZE([$gw2], [ext0],
+               [python3 -m http.server --bind 172.20.0.50 8080 >/dev/null 2>&1],
+               [http-ext0.pid])
+
+check multinode_nbctl --wait=hv sync
+m_wait_for_ports_up sw0-port1
+m_wait_column "$(m_fetch_column Chassis _uuid name=$replicated_gw_name)" \
+    Port_Binding chassis logical_port=cr-lr0-public
+
+# The replies of ext0 always go to the localnet port of ovn-gw-2.  The
+# chassis is shared, so "--wait=hv" may return before ovn-gw-2 created
+# its patch port: wait for it to have an OpenFlow port number.
+OVS_WAIT_UNTIL([m_as $gw2 ovs-vsctl list-ports br-ex | grep -q '^patch-'])
+gw2_patch=$(m_as $gw2 ovs-vsctl list-ports br-ex | grep '^patch-')
+OVS_WAIT_UNTIL([test "$(m_as $gw2 ovs-vsctl get interface $gw2_patch ofport)" -gt 0])
+gw2_patch_ofport=$(m_as $gw2 ovs-vsctl get interface $gw2_patch ofport)
+on_exit "m_as $gw2 ovs-ofctl del-flows br-ex in_port=ext0,dl_dst=$lr_mac"
+check m_as $gw2 ovs-ofctl add-flow br-ex \
+    "priority=1000,in_port=ext0,dl_dst=$lr_mac,actions=output:$gw2_patch_ofport"
+
+# Disjoint SNAT port blocks.
+on_exit "m_as $gw1 ovs-vsctl remove open . external-ids ovn-snat-port-range"
+on_exit "m_as $gw2 ovs-vsctl remove open . external-ids ovn-snat-port-range"
+check m_as $gw1 ovs-vsctl set open . external-ids:ovn-snat-port-range=4096-8191
+check m_as $gw2 ovs-vsctl set open . external-ids:ovn-snat-port-range=8192-12287
+check multinode_nbctl --wait=hv sync
+
+check_curl() {
+    M_NS_CHECK_EXEC([$compute], [sw0p1],
+                    [curl -s -S -o /dev/null --max-time 5 -w "%{http_code}\n" \
+                         http://172.20.0.50:8080], [0], [dnl
+200
+])
+}
+
+# Sum of the packets of the flows of NODE that forward to the block of
+# its peer, and of the flows that receive from the peer.
+peer_tx_packets() {
+    m_as $1 ovs-ofctl --no-names dump-flows br-int table=OFTABLE_PHY_TO_LOG | grep "priority=170," | \
+        grep -o "n_packets=[[0-9]]*" | cut -d= -f2 | awk '{s+=$1} END {print s+0}'
+}
+peer_rx_packets() {
+    port=$(m_as $1 ovs-vsctl get interface ovn-snatpeer ofport)
+    m_as $1 ovs-ofctl --no-names dump-flows br-int table=OFTABLE_PHY_TO_LOG | grep "in_port=$port " | \
+        grep -o "n_packets=[[0-9]]*" | cut -d= -f2 | awk '{s+=$1} END {print s+0}'
+}
+
+# Without peers, the replies to the connections translated by ovn-gw-1 are
+# lost on ovn-gw-2.
+M_NS_CHECK_EXEC([$compute], [sw0p1],
+                [curl -s -o /dev/null --max-time 3 http://172.20.0.50:8080],
+                [28])
+
+# With the peers configured, ovn-gw-2 forwards them to ovn-gw-1.
+for c in $gw1 $gw2; do
+    on_exit "m_as $c ovs-vsctl remove open . external-ids ovn-snat-peers ovn-snat-peer-encap-ip"
+done
+check m_as $gw1 ovs-vsctl set open . \
+    external-ids:ovn-snat-peer-encap-ip=$gw1_ip \
+    external-ids:ovn-snat-peers="$gw2_ip:8192-12287"
+check m_as $gw2 ovs-vsctl set open . \
+    external-ids:ovn-snat-peer-encap-ip=$gw2_ip \
+    external-ids:ovn-snat-peers="$gw1_ip:4096-8191"
+for c in $gw1 $gw2; do
+    OVS_WAIT_UNTIL([test "$(m_as $c ovs-vsctl get interface ovn-snatpeer ofport)" -gt 0])
+done
+check multinode_nbctl --wait=hv sync
+
+check_curl
+check_curl
+
+# The connections were translated by ovn-gw-1 to its block, and the replies
+# went through ovn-gw-2 to ovn-gw-1.
+AT_CHECK([m_as $gw1 ovs-appctl dpctl/dump-conntrack | grep "dst=172.20.0.50" | \
+          grep -o "dst=172.20.0.200,sport=8080,dport=[[0-9]]*" | cut -d= -f4 | \
+          awk '$1 < 4096 || $1 > 8191' ], [0], [])
+AT_CHECK([test $(m_as $gw1 ovs-appctl dpctl/dump-conntrack | grep -c "dst=172.20.0.200,sport=8080") -ge 2])
+AT_CHECK([test $(peer_tx_packets $gw2) -gt 0])
+AT_CHECK([test $(peer_rx_packets $gw1) -gt 0])
+AT_CHECK([test $(peer_tx_packets $gw1) -eq 0])
+
+# When ovn-gw-2 translates the connections, its block is used and the
+# replies are processed locally.
+pin_forward_path $gw2_ip
+gw2_tx=$(peer_tx_packets $gw2)
+check_curl
+AT_CHECK([m_as $gw2 ovs-appctl dpctl/dump-conntrack | grep "dst=172.20.0.50" | \
+          grep -o "dst=172.20.0.200,sport=8080,dport=[[0-9]]*" | cut -d= -f4 | \
+          awk '$1 < 8192 || $1 > 12287' ], [0], [])
+AT_CHECK([test $(m_as $gw2 ovs-appctl dpctl/dump-conntrack | grep -c "dst=172.20.0.200,sport=8080") -ge 1])
+AT_CHECK([test $(peer_tx_packets $gw2) -eq $gw2_tx])
+
+# Removing the peers stops the forwarding again.
+pin_forward_path $gw1_ip
+check m_as $gw2 ovs-vsctl remove open . external-ids ovn-snat-peers
+OVS_WAIT_UNTIL([test -z "$(m_as $gw2 ovs-vsctl --bare --columns=name find port external_ids:ovn-snat-peer-tunnel=true)"])
+check multinode_nbctl --wait=hv sync
+M_NS_CHECK_EXEC([$compute], [sw0p1],
+                [curl -s -o /dev/null --max-time 3 http://172.20.0.50:8080],
+                [28])
+
+AT_CLEANUP

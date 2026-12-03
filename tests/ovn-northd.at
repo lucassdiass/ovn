@@ -1227,6 +1227,96 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([check snat rule with template external IP])
+ovn_start
+
+check ovn-sbctl chassis-add gw1 geneve 127.0.0.1
+
+dnl Router with a distributed gateway port.
+check ovn-nbctl lr-add DR1
+check ovn-nbctl lrp-add DR1 DR1-ext 02:ac:10:02:00:01 172.16.2.1/24
+check ovn-nbctl lrp-add DR1 DR1-int 02:ac:10:02:00:02 10.0.1.1/24
+check ovn-nbctl lrp-set-gateway-chassis DR1-ext gw1
+
+dnl Gateway router.
+check ovn-nbctl lr-add GR1 -- set logical_router GR1 options:chassis=gw1
+check ovn-nbctl lrp-add GR1 GR1-ext 02:ac:10:01:00:01 172.16.1.1/24
+check ovn-nbctl lrp-add GR1 GR1-int 02:ac:10:01:00:02 10.0.0.1/24
+
+check ovn-nbctl lr-nat-add DR1 snat ^SNAT_IP 10.0.1.0/24
+check ovn-nbctl lr-nat-add GR1 snat ^SNAT_IP 10.0.0.0/24
+check ovn-nbctl --wait=sb sync
+
+ovn-sbctl dump-flows DR1 > dr1flows
+AT_CAPTURE_FILE([dr1flows])
+AT_CHECK([grep -F "SNAT_IP" dr1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_arp_resolve  ), priority=100  , match=(outport == "DR1-ext" && reg0 == ^SNAT_IP), action=(eth.dst = 02:ac:10:02:00:01; next;)
+  table=??(lr_in_arp_resolve  ), priority=150  , match=(inport == "DR1-ext" && outport == "DR1-ext" && ip4.dst == ^SNAT_IP), action=(drop;)
+  table=??(lr_in_ip_input     ), priority=120  , match=(inport == "DR1-ext" && ip4.src == ^SNAT_IP), action=(next;)
+  table=??(lr_in_unsnat       ), priority=100  , match=(ip && ip4.dst == ^SNAT_IP && inport == "DR1-ext" && is_chassis_resident("cr-DR1-ext")), action=(ct_snat;)
+  table=??(lr_out_egr_loop    ), priority=100  , match=(ip4.dst == ^SNAT_IP && outport == "DR1-ext" && is_chassis_resident("cr-DR1-ext")), action=(clone { ct_clear; inport = outport; outport = ""; eth.dst <-> eth.src; flags = 0; flags.loopback = 1; reg0 = 0; reg1 = 0; reg2 = 0; reg3 = 0; reg4 = 0; reg5 = 0; reg6 = 0; reg7 = 0; reg8 = 0; reg9 = 0; reg9[[0]] = 1; next(pipeline=ingress, table=??); };)
+  table=??(lr_out_snat        ), priority=153  , match=(ip && ip4.src == 10.0.1.0/24 && outport == "DR1-ext" && is_chassis_resident("cr-DR1-ext") && (!ct.trk || !ct.rpl)), action=(ct_snat(^SNAT_IP);)
+])
+
+ovn-sbctl dump-flows GR1 > gr1flows
+AT_CAPTURE_FILE([gr1flows])
+AT_CHECK([grep -F "SNAT_IP" gr1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_unsnat       ), priority=90   , match=(ip && ip4.dst == ^SNAT_IP), action=(ct_snat;)
+  table=??(lr_out_snat        ), priority=25   , match=(ip && ip4.src == 10.0.0.0/24 && (!ct.trk || !ct.rpl)), action=(ct_snat(^SNAT_IP);)
+])
+
+dnl The template IP is not known to northd: no ARP responder for it.
+AT_CHECK([grep -F "SNAT_IP" gr1flows dr1flows | grep -c -e "arp.op == 1" -e "nd_ns"], [1], [dnl
+0
+])
+
+dnl Template SNAT IPs are never advertised by dynamic routing, while the
+dnl other NAT external IPs still are.
+check ovn-nbctl set Logical_Router GR1 options:dynamic-routing=true
+check ovn-nbctl lrp-set-options GR1-ext dynamic-routing-redistribute=nat
+check ovn-nbctl --wait=sb lr-nat-add GR1 snat 172.16.1.20 10.0.5.0/24
+check_row_count Advertised_Route 1 ip_prefix="172.16.1.20"
+check_row_count Advertised_Route 0 ip_prefix="^SNAT_IP"
+
+dnl IPv6, address family taken from logical_ip.
+check ovn-nbctl lrp-del GR1-int -- lrp-add GR1 GR1-int 02:ac:10:01:00:02 10.0.0.1/24 fd11::1/64
+check ovn-nbctl --wait=sb lr-nat-add GR1 snat ^SNAT_IP6 fd11::/64
+ovn-sbctl dump-flows GR1 > gr1flows
+AT_CHECK([grep -F "SNAT_IP6" gr1flows | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_unsnat       ), priority=90   , match=(ip && ip6.dst == ^SNAT_IP6), action=(ct_snat;)
+  table=??(lr_out_snat        ), priority=65   , match=(ip && ip6.src == fd11::/64 && (!ct.trk || !ct.rpl)), action=(ct_snat(^SNAT_IP6);)
+])
+
+dnl Template external IPs are only accepted for stateful snat.
+AT_CHECK([ovn-nbctl lr-nat-add GR1 dnat ^DNAT_IP 10.0.0.5], [1], [],
+[ovn-nbctl: ^DNAT_IP: template external IP is only supported for snat type.
+])
+AT_CHECK([ovn-nbctl lr-nat-add GR1 dnat_and_snat ^DNAT_IP 10.0.0.5], [1], [],
+[ovn-nbctl: ^DNAT_IP: template external IP is only supported for snat type.
+])
+AT_CHECK([ovn-nbctl --stateless lr-nat-add GR1 snat ^SNAT_IP 10.0.6.0/24], [1], [],
+[ovn-nbctl: stateless is not applicable to template external IP
+])
+AT_CHECK([ovn-nbctl lr-nat-add GR1 snat ^1BAD 10.0.6.0/24], [1], [],
+[ovn-nbctl: ^1BAD: Not a valid template variable name.
+])
+AT_CHECK([ovn-nbctl lr-nat-add GR1 snat ^SNAT_IP 10.0.0.0/24], [1], [],
+[ovn-nbctl: ^SNAT_IP, 10.0.0.0/24: a NAT with this external_ip and logical_ip already exists
+])
+
+dnl northd also rejects a template external IP on a non-snat NAT.
+AT_CHECK([ovn-nbctl --wait=sb -- --id=@nat create NAT type=dnat \
+    external_ip='"^DNAT_IP"' logical_ip=10.0.0.5 \
+    -- add Logical_Router GR1 nat @nat], [0], [ignore])
+AT_CHECK([ovn-sbctl dump-flows GR1 | grep -c "DNAT_IP"], [1], [dnl
+0
+])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([check portrange dnat, snat and dnat_and_snat rules])
 ovn_start
 

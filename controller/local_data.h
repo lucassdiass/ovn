@@ -164,7 +164,8 @@ void local_nonvif_data_run(const struct ovsrec_bridge *br_int,
                            struct ovsdb_idl_index *sbrec_chassis_by_name,
                            struct simap *patch_ofports,
                            struct hmap *chassis_tunnels,
-                           struct flow_based_tunnel *flow_tunnels);
+                           struct flow_based_tunnel *flow_tunnels,
+                           ofp_port_t *snat_peer_ofport);
 
 bool local_nonvif_data_handle_ovs_iface_changes(
     const struct ovsrec_interface_table *);

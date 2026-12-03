@@ -25,6 +25,7 @@
 #include "lib/ovn-sb-idl.h"
 #include "lib/ovsdb-idl.h"
 #include "ovn-controller.h"
+#include "snat-peer.h"
 
 VLOG_DEFINE_THIS_MODULE(encaps);
 
@@ -58,6 +59,9 @@ struct tunnel_ctx {
 
     /* Contains 'struct ovsrec_port' by name if it's evpn tunnel. */
     struct shash evpn_tunnels;
+
+    /* Contains 'struct ovsrec_port' by name if it's a SNAT peer tunnel. */
+    struct shash snat_peer_tunnels;
 
     struct ovsdb_idl_txn *ovs_txn;
     const struct ovsrec_open_vswitch_table *ovs_table;
@@ -567,6 +571,76 @@ create_evpn_tunnels(struct tunnel_ctx *tc)
     sset_destroy(&vxlan_ports);
 }
 
+static bool
+is_snat_peer_tunnel_port(const struct ovsrec_port *port, const char *dst_port)
+{
+    if (port->n_interfaces != 1) {
+        return false;
+    }
+
+    const struct ovsrec_interface *iface = port->interfaces[0];
+    return !strcmp(iface->type, "geneve")
+           && !strcmp(smap_get_def(&iface->options, "local_ip", ""), "flow")
+           && !strcmp(smap_get_def(&iface->options, "remote_ip", ""), "flow")
+           && !strcmp(smap_get_def(&iface->options, "key", ""), "flow")
+           && !strcmp(smap_get_def(&iface->options, "dst_port", ""),
+                      dst_port);
+}
+
+/* Creates the Geneve tunnel port used to forward SNAT replies to the other
+ * nodes of a replicated gateway, if "ovn-snat-peers" is configured.  See
+ * snat-peer.h. */
+static void
+create_snat_peer_tunnel(struct tunnel_ctx *tc)
+{
+    struct snat_peer_config cfg;
+    snat_peer_config_init(&cfg);
+    snat_peer_config_read(&cfg, tc->ovs_table, tc->this_chassis->name);
+    if (!snat_peer_config_is_enabled(&cfg)) {
+        snat_peer_config_destroy(&cfg);
+        return;
+    }
+
+    char *dst_port = xasprintf("%"PRIu16, cfg.dst_port);
+    char *name = xasprintf("ovn%s-snatpeer", get_chassis_idx(tc->ovs_table));
+    const struct ovsrec_port *port =
+        shash_find_and_delete(&tc->snat_peer_tunnels, name);
+
+    const struct smap id = SMAP_CONST1(&id, SNAT_PEER_TUNNEL_EXT_ID, "true");
+    if (!port) {
+        port = ovsrec_port_insert(tc->ovs_txn);
+        ovsrec_port_set_name(port, name);
+        ovsrec_port_set_external_ids(port, &id);
+        ovsrec_bridge_update_ports_addvalue(tc->br_int, port);
+    }
+
+    if (!is_snat_peer_tunnel_port(port, dst_port)) {
+        struct smap options = SMAP_INITIALIZER(&options);
+        smap_add(&options, "local_ip", "flow");
+        smap_add(&options, "remote_ip", "flow");
+        smap_add(&options, "key", "flow");
+        smap_add(&options, "dst_port", dst_port);
+
+        /* Reconfigure the existing interface in place, e.g., on a change of
+         * the UDP port, rather than replacing it. */
+        const struct ovsrec_interface *iface =
+            port->n_interfaces == 1 ? port->interfaces[0] : NULL;
+        if (!iface || strcmp(iface->name, name)) {
+            struct ovsrec_interface *new_iface =
+                ovsrec_interface_insert(tc->ovs_txn);
+            ovsrec_interface_set_name(new_iface, name);
+            ovsrec_port_set_interfaces(port, &new_iface, 1);
+            iface = new_iface;
+        }
+        ovsrec_interface_set_type(iface, "geneve");
+        ovsrec_interface_set_options(iface, &options);
+        smap_destroy(&options);
+    }
+
+    free(name);
+    free(dst_port);
+    snat_peer_config_destroy(&cfg);
+}
 
 bool
 is_flow_based_tunnels_enabled(
@@ -788,6 +862,7 @@ encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
         .tunnel = SHASH_INITIALIZER(&tc.tunnel),
         .port_names = SSET_INITIALIZER(&tc.port_names),
         .evpn_tunnels = SHASH_INITIALIZER(&tc.evpn_tunnels),
+        .snat_peer_tunnels = SHASH_INITIALIZER(&tc.snat_peer_tunnels),
         .br_int = br_int,
         .this_chassis = this_chassis,
         .ovs_table = ovs_table,
@@ -829,6 +904,11 @@ encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
         if (smap_get_bool(&port->external_ids, "ovn-evpn-tunnel", false)) {
             shash_add(&tc.evpn_tunnels, port->name, port);
         }
+
+        if (smap_get_bool(&port->external_ids, SNAT_PEER_TUNNEL_EXT_ID,
+                          false)) {
+            shash_add(&tc.snat_peer_tunnels, port->name, port);
+        }
     }
 
     /* Create OVN tunnels (mode-specific). */
@@ -839,6 +919,7 @@ encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
     }
 
     create_evpn_tunnels(&tc);
+    create_snat_peer_tunnel(&tc);
 
     /* Delete any existing OVN tunnels that were not still around. */
     struct shash_node *node;
@@ -858,7 +939,15 @@ encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
 
     shash_destroy(&tc.tunnel);
     sset_destroy(&tc.port_names);
+    /* Delete any stale SNAT peer tunnels. */
+    SHASH_FOR_EACH_SAFE (node, &tc.snat_peer_tunnels) {
+        const struct ovsrec_port *port = node->data;
+        ovsrec_bridge_update_ports_delvalue(br_int, port);
+        shash_delete(&tc.snat_peer_tunnels, node);
+    }
+
     shash_destroy(&tc.evpn_tunnels);
+    shash_destroy(&tc.snat_peer_tunnels);
 }
 
 /* Returns true if the database is all cleaned up, false if more work is
@@ -878,7 +967,9 @@ encaps_cleanup(struct ovsdb_idl_txn *ovs_idl_txn,
     for (size_t i = 0; i < br_int->n_ports; i++) {
         struct ovsrec_port *port = br_int->ports[i];
         if (!smap_get(&port->external_ids, OVN_TUNNEL_ID) &&
-            !smap_get_bool(&port->external_ids, "ovn-evpn-tunnel", false)) {
+            !smap_get_bool(&port->external_ids, "ovn-evpn-tunnel", false) &&
+            !smap_get_bool(&port->external_ids, SNAT_PEER_TUNNEL_EXT_ID,
+                           false)) {
             ports[n++] = port;  /* Keep non-tunnel ports */
         }
     }

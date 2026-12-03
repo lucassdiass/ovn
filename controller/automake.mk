@@ -49,6 +49,8 @@ controller_ovn_controller_SOURCES = \
 	controller/physical.h \
 	controller/local_data.c \
 	controller/local_data.h \
+	controller/snat-peer.c \
+	controller/snat-peer.h \
 	controller/ovsport.h \
 	controller/ovsport.c \
 	controller/vif-plug.h \

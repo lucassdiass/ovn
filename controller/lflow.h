@@ -148,6 +148,9 @@ struct lflow_ctx_in {
     const struct shash *lbinding_lports;
     bool localnet_learn_fdb;
     bool localnet_learn_fdb_changed;
+    /* "ovn-snat-port-range" of this chassis, both 0 if unset. */
+    uint16_t snat_port_min;
+    uint16_t snat_port_max;
 };
 
 struct lflow_ctx_out {

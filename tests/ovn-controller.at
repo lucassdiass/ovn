@@ -2923,6 +2923,313 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - Local template vars from OVS external_ids])
+AT_KEYWORDS([templates snat])
+ovn_start
+
+net_add n1
+sim_add hv
+as hv
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+m4_define([GET_LOCAL_TEMPLATE_VARS],
+    [ovn-appctl debug/dump-local-template-vars | grep -v 'Local template vars'])
+
+dnl Gateway router on 'hv' with a per-chassis SNAT external IP.
+check ovn-nbctl lr-add gr -- set Logical_Router gr options:chassis=hv
+check ovn-nbctl lrp-add gr gr-int 00:00:00:00:01:01 10.0.0.1/24
+check ovn-nbctl lrp-add gr gr-ext 00:00:00:00:02:01 172.16.1.1/24
+check ovn-nbctl ls-add sw
+check ovn-nbctl lsp-add-router-port sw sw-gr gr-int
+check ovn-nbctl lr-nat-add gr snat ^SNAT_IP 10.0.0.0/24
+AT_CHECK([ovn-nbctl --wait=hv create Chassis_Template_Var chassis="hv"], [0], [ignore])
+
+dnl Undefined template: no SNAT flows.
+AT_CHECK([ovs-ofctl dump-flows br-int | grep -c "nat(src=[[0-9.]]*)"], [1], [dnl
+0
+])
+
+dnl SB value only.
+check ovn-nbctl --wait=hv set Chassis_Template_Var hv variables:SNAT_IP=172.16.1.10
+AT_CHECK([GET_LOCAL_TEMPLATE_VARS], [0], [dnl
+name: 'SNAT_IP' value: '172.16.1.10'
+])
+OVS_WAIT_UNTIL([ovs-ofctl dump-flows br-int | grep -q "nat(src=172.16.1.10)"])
+
+dnl Local values take precedence over the SB ones and can add new vars.
+check ovs-vsctl set open . \
+    external_ids:ovn-local-template-var-SNAT_IP=172.16.1.11 \
+    external_ids:ovn-local-template-var-OTHER="10.0.0.2:80,10.0.0.3:80"
+OVS_WAIT_UNTIL([test "$(GET_LOCAL_TEMPLATE_VARS)" = "\
+name: 'OTHER' value: '10.0.0.2:80,10.0.0.3:80'
+name: 'SNAT_IP' value: '172.16.1.11'"])
+OVS_WAIT_UNTIL([ovs-ofctl dump-flows br-int | grep -q "nat(src=172.16.1.11)"])
+AT_CHECK([ovs-ofctl dump-flows br-int | grep -c "nat(src=172.16.1.10)"], [1], [dnl
+0
+])
+
+dnl SB updates of an overridden var don't change the local value.
+check ovn-nbctl --wait=hv set Chassis_Template_Var hv variables:SNAT_IP=172.16.1.12
+AT_CHECK([GET_LOCAL_TEMPLATE_VARS], [0], [dnl
+name: 'OTHER' value: '10.0.0.2:80,10.0.0.3:80'
+name: 'SNAT_IP' value: '172.16.1.11'
+])
+
+dnl SB updates of other vars are still applied.
+check ovn-nbctl --wait=hv set Chassis_Template_Var hv variables:FOO=bar
+AT_CHECK([GET_LOCAL_TEMPLATE_VARS], [0], [dnl
+name: 'FOO' value: 'bar'
+name: 'OTHER' value: '10.0.0.2:80,10.0.0.3:80'
+name: 'SNAT_IP' value: '172.16.1.11'
+])
+
+dnl Entries with an empty name or value are ignored.
+check ovs-vsctl remove open . external_ids ovn-local-template-var-OTHER \
+    -- set open . external_ids:ovn-local-template-var-="x" \
+    -- set open . external_ids:ovn-local-template-var-EMPTY='""'
+OVS_WAIT_UNTIL([test "$(GET_LOCAL_TEMPLATE_VARS)" = "\
+name: 'FOO' value: 'bar'
+name: 'SNAT_IP' value: '172.16.1.11'"])
+
+dnl Removing the local override falls back to the SB value.
+check ovs-vsctl remove open . external_ids ovn-local-template-var-SNAT_IP
+OVS_WAIT_UNTIL([ovs-ofctl dump-flows br-int | grep -q "nat(src=172.16.1.12)"])
+AT_CHECK([GET_LOCAL_TEMPLATE_VARS], [0], [dnl
+name: 'FOO' value: 'bar'
+name: 'SNAT_IP' value: '172.16.1.12'
+])
+
+OVN_CLEANUP([hv
+/error parsing.*\^/d
+/Ignoring local template variable with empty/d])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - SNAT port range from OVS external_ids])
+AT_KEYWORDS([snat])
+ovn_start
+
+net_add n1
+sim_add hv
+as hv
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+m4_define([SNAT_ACTIONS],
+    [ovs-ofctl dump-flows br-int | grep -oE "nat.src=@<:@0-9.:,a-z-@:>@+" | cut -d= -f2 | sort -u])
+
+dnl Gateway router on 'hv' with one SNAT rule without and one with
+dnl external_port_range, and a DNAT rule.
+check ovn-nbctl lr-add gr -- set Logical_Router gr options:chassis=hv
+check ovn-nbctl lrp-add gr gr-int 00:00:00:00:01:01 10.0.0.1/16
+check ovn-nbctl lrp-add gr gr-ext 00:00:00:00:02:01 172.16.1.1/24
+check ovn-nbctl ls-add sw
+check ovn-nbctl lsp-add-router-port sw sw-gr gr-int
+check ovn-nbctl lr-nat-add gr snat 172.16.1.20 10.0.0.0/24
+check ovn-nbctl --portrange lr-nat-add gr snat 172.16.1.21 10.0.1.0/24 \
+    30000-30100
+check ovn-nbctl lr-nat-add gr dnat 172.16.1.22 10.0.0.22
+check ovn-nbctl --wait=hv sync
+
+AT_CHECK([SNAT_ACTIONS], [0], [dnl
+172.16.1.20
+172.16.1.21:30000-30100,random
+])
+AT_CHECK([ovs-ofctl dump-flows br-int | grep -c "nat.dst=10.0.0.22."],
+         [0], [ignore])
+
+dnl The local range applies to SNAT to an IP without a range of its own,
+dnl and not to DNAT.
+check ovs-vsctl set open . external_ids:ovn-snat-port-range=4096-8191
+OVS_WAIT_UNTIL_EQUAL([SNAT_ACTIONS], [dnl
+172.16.1.20:4096-8191,random
+172.16.1.21:30000-30100,random])
+AT_CHECK([ovs-ofctl dump-flows br-int | grep "nat.dst=" | grep -c 4096],
+         [1], [dnl
+0
+])
+
+dnl The chassis specific key takes precedence.
+check ovs-vsctl set open . external_ids:ovn-snat-port-range-hv=8192-12287
+OVS_WAIT_UNTIL_EQUAL([SNAT_ACTIONS], [dnl
+172.16.1.20:8192-12287,random
+172.16.1.21:30000-30100,random])
+check ovs-vsctl remove open . external_ids ovn-snat-port-range-hv
+OVS_WAIT_UNTIL_EQUAL([SNAT_ACTIONS], [dnl
+172.16.1.20:4096-8191,random
+172.16.1.21:30000-30100,random])
+
+dnl Invalid ranges are ignored.
+for range in 0-100 200-100 1-65536 100-200x foo; do
+    check ovs-vsctl set open . external_ids:ovn-snat-port-range=$range
+    OVS_WAIT_UNTIL_EQUAL([SNAT_ACTIONS], [dnl
+172.16.1.20
+172.16.1.21:30000-30100,random])
+    OVS_WAIT_UNTIL([grep -q "Invalid ovn-snat-port-range \"$range\"" \
+                    hv/ovn-controller.log])
+done
+
+dnl Removing it restores the default.
+check ovs-vsctl set open . external_ids:ovn-snat-port-range=4096-8191
+OVS_WAIT_UNTIL_EQUAL([SNAT_ACTIONS], [dnl
+172.16.1.20:4096-8191,random
+172.16.1.21:30000-30100,random])
+check ovs-vsctl remove open . external_ids ovn-snat-port-range
+OVS_WAIT_UNTIL_EQUAL([SNAT_ACTIONS], [dnl
+172.16.1.20
+172.16.1.21:30000-30100,random])
+
+OVN_CLEANUP([hv
+/Invalid ovn-snat-port-range/d])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - SNAT replies forwarded to replicated gateway peers])
+AT_KEYWORDS([snat])
+ovn_start
+
+net_add n1
+sim_add hv
+as hv
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+check ovs-vsctl set open . external_ids:ovn-bridge-mappings=phys:br-phys
+
+dnl Gateway router on 'hv' connected to a provider network.
+check ovn-nbctl lr-add gr -- set Logical_Router gr options:chassis=hv
+check ovn-nbctl lrp-add gr gr-ext 00:00:00:00:02:01 172.16.1.1/24
+check ovn-nbctl ls-add public
+check ovn-nbctl lsp-add-router-port public public-gr gr-ext
+check ovn-nbctl lsp-add-localnet-port public ln phys
+check ovn-nbctl lr-nat-add gr snat 172.16.1.20 10.0.0.0/24
+check ovn-nbctl --wait=hv sync
+
+dp_key=$(printf "0x%x" $(fetch_column Datapath_Binding tunnel_key external_ids:name=public))
+ln_key=$(fetch_column Port_Binding tunnel_key logical_port=ln)
+geneve=$(printf "0x%x" $((ln_key << 16)))
+patch_ofport=$(ovs-vsctl get interface patch-br-int-to-ln ofport)
+
+m4_define([PEER_TUNNEL],
+    [ovs-vsctl --bare --columns=name find port external_ids:ovn-snat-peer-tunnel=true])
+m4_define([PEER_SEND_FLOWS],
+    [ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG | grep "priority=170" | ofctl_strip_all | sort])
+m4_define([PEER_RECV_FLOWS],
+    [ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG | grep "tun_metadata0=$geneve," | ofctl_strip_all])
+
+dnl Nothing is forwarded without peers, and no tunnel is created.
+AT_CHECK([PEER_TUNNEL], [0], [])
+AT_CHECK([PEER_SEND_FLOWS], [0], [])
+
+dnl This node uses 4096-8191, the peers 8192-12287 (one aligned block) and
+dnl 12288-12290 (two prefixes, since it is not aligned).
+check ovs-vsctl set open . external_ids:ovn-snat-port-range=4096-8191 \
+    external_ids:ovn-snat-peer-encap-ip=10.10.0.1 \
+    external_ids:ovn-snat-peers="10.10.0.2:8192-12287,10.10.0.3:12288-12290"
+
+OVS_WAIT_UNTIL_EQUAL([PEER_TUNNEL], [ovn-snatpeer])
+AT_CHECK([ovs-vsctl get interface ovn-snatpeer type options:dst_port \
+              options:local_ip options:remote_ip options:key], [0], [dnl
+geneve
+"6082"
+flow
+flow
+flow
+])
+OVS_WAIT_UNTIL([test "$(ovs-vsctl get interface ovn-snatpeer ofport)" -gt 0])
+peer_ofport=$(ovs-vsctl get interface ovn-snatpeer ofport)
+
+dnl TCP and UDP, IPv4 and IPv6, for every prefix of every peer.
+OVS_WAIT_UNTIL([test $(PEER_SEND_FLOWS | wc -l) -eq 12])
+AT_CHECK_UNQUOTED([PEER_SEND_FLOWS | grep " priority=170,tcp,"], [0], [dnl
+ priority=170,tcp,in_port=$patch_ofport,vlan_tci=0x0000/0x1000,dl_dst=00:00:00:00:00:00/01:00:00:00:00:00,nw_frag=no,tp_dst=0x2000/0xf000 actions=load:$dp_key->NXM_NX_TUN_ID[[0..23]],set_field:$geneve->tun_metadata0,load:0xa0a0001->NXM_NX_TUN_IPV4_SRC[[]],load:0xa0a0002->NXM_NX_TUN_IPV4_DST[[]],output:$peer_ofport
+ priority=170,tcp,in_port=$patch_ofport,vlan_tci=0x0000/0x1000,dl_dst=00:00:00:00:00:00/01:00:00:00:00:00,nw_frag=no,tp_dst=0x3000/0xfffe actions=load:$dp_key->NXM_NX_TUN_ID[[0..23]],set_field:$geneve->tun_metadata0,load:0xa0a0001->NXM_NX_TUN_IPV4_SRC[[]],load:0xa0a0003->NXM_NX_TUN_IPV4_DST[[]],output:$peer_ofport
+ priority=170,tcp,in_port=$patch_ofport,vlan_tci=0x0000/0x1000,dl_dst=00:00:00:00:00:00/01:00:00:00:00:00,nw_frag=no,tp_dst=12290 actions=load:$dp_key->NXM_NX_TUN_ID[[0..23]],set_field:$geneve->tun_metadata0,load:0xa0a0001->NXM_NX_TUN_IPV4_SRC[[]],load:0xa0a0003->NXM_NX_TUN_IPV4_DST[[]],output:$peer_ofport
+])
+for proto in udp tcp6 udp6; do
+    AT_CHECK([test $(PEER_SEND_FLOWS | grep -c " priority=170,$proto,") -eq 3])
+done
+
+dnl Packets from a peer are processed as received on the localnet port.
+AT_CHECK_UNQUOTED([PEER_RECV_FLOWS | sed 's/ actions=.*//'], [0], [dnl
+ priority=100,tun_id=$dp_key,tun_metadata0=$geneve,in_port=$peer_ofport
+])
+ln_hex=$(printf "0x%x" $ln_key)
+AT_CHECK([PEER_RECV_FLOWS | grep -cF "load:$dp_key->OXM_OF_METADATA@<:@@:>@,load:$ln_hex->NXM_NX_REG14@<:@@:>@,"], [0], [1
+])
+AT_CHECK([PEER_RECV_FLOWS | grep -c "resubmit(,OFTABLE_LOG_INGRESS_PIPELINE)$"], [0], [1
+])
+
+dnl A reply for the block of a peer is sent to it, one for the local
+dnl block goes through the logical pipeline.  Fragments are never forwarded.
+dnl (There is no route to the peers in the sandbox, so only the OpenFlow
+dnl part of the trace is checked.)
+pkt="in_port=$patch_ofport,dl_src=00:00:00:00:00:99,dl_dst=00:00:00:00:02:01,nw_src=172.16.1.100,nw_dst=172.16.1.20"
+trace_peer() {
+    ovs-appctl ofproto/trace br-int "$1" > trace
+    if grep -q "output:$peer_ofport" trace; then
+        grep -o "set_field:.*->tun_dst" trace
+    else
+        echo local
+    fi
+}
+AT_CHECK([trace_peer "tcp,$pkt,tcp_src=80,tcp_dst=8200"], [0], [dnl
+set_field:10.10.0.2->tun_dst
+])
+AT_CHECK([trace_peer "udp,$pkt,udp_src=80,udp_dst=12290"], [0], [dnl
+set_field:10.10.0.3->tun_dst
+])
+AT_CHECK([trace_peer "tcp,$pkt,tcp_src=80,tcp_dst=4100"], [0], [local
+])
+AT_CHECK([trace_peer "tcp,$pkt,tcp_src=80,tcp_dst=8200,nw_frag=first"], [0], [local
+])
+
+dnl A tagged localnet port matches and strips its tag.
+check ovn-nbctl --wait=hv set Logical_Switch_Port ln tag_request=10
+OVS_WAIT_UNTIL([test $(PEER_SEND_FLOWS | grep -c "dl_vlan=10,") -eq 12])
+AT_CHECK([PEER_SEND_FLOWS | grep -c "actions=strip_vlan,load:"], [0], [12
+])
+check ovn-nbctl --wait=hv remove Logical_Switch_Port ln tag_request 10
+
+dnl The tunnel UDP port can be changed.  ovs-vswitchd logs an error from
+dnl the dpif-offload provider when the port of a tunnel changes, which is
+dnl filtered out at cleanup.
+check ovs-vsctl set open . external_ids:ovn-snat-peer-dst-port=6090
+OVS_WAIT_UNTIL([test "$(ovs-vsctl get interface ovn-snatpeer options:dst_port)" = '"6090"'])
+
+dnl Invalid entries are ignored.
+check ovs-vsctl set open . \
+    external_ids:ovn-snat-peers="10.10.0.2:8192-12287,foo:1-2,10.10.0.4:0-10,fd00::4:20000-20001"
+OVS_WAIT_UNTIL([grep -q 'Invalid ovn-snat-peers entry "foo:1-2"' hv/ovn-controller.log])
+OVS_WAIT_UNTIL([grep -q 'Invalid ovn-snat-peers entry "10.10.0.4:0-10"' hv/ovn-controller.log])
+OVS_WAIT_UNTIL([grep -q 'entry "fd00::4:20000-20001" has a different address family' hv/ovn-controller.log])
+OVS_WAIT_UNTIL([test $(PEER_SEND_FLOWS | wc -l) -eq 4])
+
+dnl Without a local address nothing is forwarded, and the tunnel is removed.
+check ovs-vsctl remove open . external_ids ovn-snat-peer-encap-ip
+OVS_WAIT_UNTIL([grep -q 'ovn-snat-peer-encap-ip "" is missing or invalid' hv/ovn-controller.log])
+OVS_WAIT_UNTIL([test -z "$(PEER_TUNNEL)"])
+OVS_WAIT_UNTIL([test -z "$(PEER_SEND_FLOWS)"])
+AT_CHECK([PEER_RECV_FLOWS], [0], [])
+
+dnl Back, then removing the peers removes everything.
+check ovs-vsctl set open . external_ids:ovn-snat-peer-encap-ip=10.10.0.1
+OVS_WAIT_UNTIL([test $(PEER_SEND_FLOWS | wc -l) -eq 4])
+check ovs-vsctl remove open . external_ids ovn-snat-peers
+OVS_WAIT_UNTIL([test -z "$(PEER_TUNNEL)"])
+OVS_WAIT_UNTIL([test -z "$(PEER_SEND_FLOWS)"])
+
+OVN_CLEANUP([hv
+/Invalid ovn-snat-peers entry/d
+/has a different address family/d
+/ovn-snat-peer-encap-ip .* is missing or invalid/d
+/Failed adding netdev ovn-snatpeer to dpif-offload provider/d])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([ovn-controller - Requested SNAT Zone in router creation transaction])
 ovn_start
 

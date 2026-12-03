@@ -48,6 +48,7 @@
 #include "ovn/actions.h"
 #include "if-status.h"
 #include "physical.h"
+#include "snat-peer.h"
 #include "pinctrl.h"
 #include "openvswitch/shash.h"
 #include "simap.h"
@@ -1126,6 +1127,127 @@ put_chassis_mac_conj_id_flow(const struct sbrec_chassis_table *chassis_table,
     }
 
     free_remote_chassis_macs();
+}
+
+/* Sets in 'match' the 32-bit OVN Geneve option to 'value'. */
+static void
+match_set_ovn_geneve(struct match *match, enum mf_field_id mff_ovn_geneve,
+                     uint32_t value)
+{
+    const struct mf_field *mf = mf_from_id(mff_ovn_geneve);
+    union mf_value v, m;
+    memset(&v, 0, sizeof v);
+    memset(&m, 0, sizeof m);
+
+    ovs_be32 be_value = htonl(value);
+    memcpy(&v.tun_metadata[mf->n_bytes - 4], &be_value, 4);
+    memset(&m.tun_metadata[mf->n_bytes - 4], 0xff, 4);
+    tun_metadata_set_match(mf, &v, &m, match, NULL);
+}
+
+/* Replicated gateway SNAT peers (see snat-peer.h).
+ *
+ * Table 0, priority 170, for every peer and for every 'tp_dst' prefix of its
+ * SNAT port block:
+ *
+ *   Unicast, non-fragmented TCP and UDP packets received on the localnet
+ *   port 'binding' whose destination port belongs to the peer's block are
+ *   encapsulated, with the logical datapath in the tunnel key and the
+ *   localnet port as logical input port in the OVN Geneve option, and sent
+ *   to the peer.  The priority is lower than the chassis MAC replacement
+ *   flows (180) and higher than the regular localnet flows (150/100).
+ *
+ * Table 0, priority 100:
+ *
+ *   Packets received from a peer for the localnet port 'binding' are
+ *   processed exactly as if they had been received on the local localnet
+ *   port.  They are never forwarded again, so a disagreement between the
+ *   peers about the port blocks cannot create a loop. */
+static void
+put_snat_peer_flows(const struct physical_ctx *ctx,
+                    const struct sbrec_port_binding *binding,
+                    ofp_port_t ofport, int tag,
+                    const struct zone_ids *zone_ids,
+                    struct ofpbuf *ofpacts,
+                    struct ovn_desired_flow_table *flow_table)
+{
+    const struct snat_peer_config *cfg = ctx->snat_peers;
+    if (!cfg || !snat_peer_config_is_enabled(cfg) || !ctx->snat_peer_ofport
+        || !ctx->mff_ovn_geneve) {
+        return;
+    }
+
+    uint32_t dp_key = binding->datapath->tunnel_key;
+    uint32_t port_key = binding->tunnel_key;
+    uint32_t geneve_value = port_key << 16;
+    struct match match;
+
+    /* Packets received from a peer. */
+    ofpbuf_clear(ofpacts);
+    match_init_catchall(&match);
+    match_set_in_port(&match, ctx->snat_peer_ofport);
+    match_set_tun_id(&match, htonll(dp_key));
+    match_set_ovn_geneve(&match, ctx->mff_ovn_geneve, geneve_value);
+    load_logical_ingress_metadata(binding, zone_ids, ctx->n_encap_ips,
+                                  ctx->encap_ips, ofpacts, true);
+    put_resubmit(OFTABLE_LOG_INGRESS_PIPELINE, ofpacts);
+    ofctrl_add_flow(flow_table, OFTABLE_PHY_TO_LOG, 100,
+                    binding->header_.uuid.parts[0], &match, ofpacts,
+                    &binding->header_.uuid);
+
+    /* Replies that belong to a peer. */
+    static const uint16_t dl_types[] = { ETH_TYPE_IP, ETH_TYPE_IPV6 };
+    static const uint8_t nw_protos[] = { IPPROTO_TCP, IPPROTO_UDP };
+    const struct eth_addr eth_mcast = ETH_ADDR_C(01, 00, 00, 00, 00, 00);
+
+    for (size_t i = 0; i < cfg->n_peers; i++) {
+        const struct snat_peer *peer = &cfg->peers[i];
+
+        ofpbuf_clear(ofpacts);
+        if (tag) {
+            ofpact_put_STRIP_VLAN(ofpacts);
+        }
+        put_load(dp_key, MFF_TUN_ID, 0, 24, ofpacts);
+        put_load(geneve_value, ctx->mff_ovn_geneve, 0, 32, ofpacts);
+        put_set_tunnel_ip(cfg->local_ip, true, ofpacts);
+        put_set_tunnel_ip(peer->ip, false, ofpacts);
+        ofpact_put_OUTPUT(ofpacts)->port = ctx->snat_peer_ofport;
+
+        /* Split the block into prefixes that can be matched with a mask:
+         * the largest aligned power of two block starting at 'lo' that
+         * does not go past the end of the range, repeatedly. */
+        uint32_t lo = peer->port_min;
+        while (lo <= peer->port_max) {
+            uint32_t size = lo ? (lo & -lo) : 0x10000;
+            while (lo + size - 1 > peer->port_max) {
+                size >>= 1;
+            }
+            ovs_be16 tp_dst = htons(lo);
+            ovs_be16 tp_mask = htons((uint16_t) ~(size - 1));
+
+            for (size_t j = 0; j < ARRAY_SIZE(dl_types); j++) {
+                for (size_t k = 0; k < ARRAY_SIZE(nw_protos); k++) {
+                    match_init_catchall(&match);
+                    match_set_in_port(&match, ofport);
+                    if (tag) {
+                        match_set_dl_vlan(&match, htons(tag), 0);
+                    } else {
+                        match_set_dl_tci_masked(&match, 0, htons(VLAN_CFI));
+                    }
+                    match_set_dl_dst_masked(&match, eth_addr_zero,
+                                            eth_mcast);
+                    match_set_dl_type(&match, htons(dl_types[j]));
+                    match_set_nw_proto(&match, nw_protos[k]);
+                    match_set_nw_frag_masked(&match, 0, FLOW_NW_FRAG_MASK);
+                    match_set_tp_dst_masked(&match, tp_dst, tp_mask);
+                    ofctrl_add_flow(flow_table, OFTABLE_PHY_TO_LOG, 170,
+                                    binding->header_.uuid.parts[0], &match,
+                                    ofpacts, &binding->header_.uuid);
+                }
+            }
+            lo += size;
+        }
+    }
 }
 
 static void
@@ -2523,6 +2645,8 @@ consider_port_binding(const struct physical_ctx *ctx,
             put_replace_chassis_mac_flows(ctx->ct_zones, binding,
                                           ctx->local_datapaths, ofpacts_p,
                                           ofport, flow_table);
+            put_snat_peer_flows(ctx, binding, ofport, tag, &zone_ids,
+                                ofpacts_p, flow_table);
         }
 
         /* Table 89, Priority 100.
