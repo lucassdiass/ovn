@@ -116,6 +116,11 @@ Post v26.09.0
      these will trigger a warning in ovn-northd and will be ignored.
      ovn-nbctl lr-policy-add will not allow policies with priority 0 to be
      added.
+   - Logical switches with other_config:broadcast-arps-to-all-routers=false
+     no longer flood multicast IPv6 Neighbor Advertisements and Router
+     Advertisements to the connected routers, and only send IPv6 Router
+     Solicitations to the routers that have ipv6_ra_configs:address_mode
+     configured.
 
 OVN v26.09.0 - xxx xx xxxx
 --------------------------

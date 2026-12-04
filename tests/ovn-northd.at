@@ -9081,6 +9081,82 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([check broadcast-arps-to-all-routers option -- IPv6 ND NA/RS/RA])
+ovn_start
+
+check ovn-nbctl ls-add S1
+check ovn-nbctl lsp-add S1 S1-VIF
+check ovn-nbctl lsp-set-addresses S1-VIF "02:ac:10:01:00:02 unknown"
+
+# R1 replies to Router Solicitations, R2 doesn't (no RA config) and R3 has
+# only a link-local IPv6 address.
+check ovn-nbctl lr-add R1
+check ovn-nbctl lrp-add R1 R1-S1 02:ac:10:01:00:01 fd01::1/64
+check ovn-nbctl set logical_router_port R1-S1 ipv6_ra_configs:address_mode=slaac
+check ovn-nbctl lsp-add-router-port S1 S1-R1 R1-S1
+
+check ovn-nbctl lr-add R2
+check ovn-nbctl lrp-add R2 R2-S1 02:ac:10:01:00:11 fd01::2/64
+check ovn-nbctl lsp-add-router-port S1 S1-R2 R2-S1
+
+check ovn-nbctl lr-add R3
+check ovn-nbctl lrp-add R3 R3-S1 02:ac:10:01:00:21 fe80::3/64
+check ovn-nbctl set logical_router_port R3-S1 ipv6_ra_configs:address_mode=slaac
+check ovn-nbctl lsp-add-router-port S1 S1-R3 R3-S1
+check ovn-nbctl --wait=sb sync
+
+check_l2_lkup_nd() {
+    ovn-sbctl lflow-list S1 > S1flows
+    AT_CAPTURE_FILE([S1flows])
+    grep ls_in_l2_lkup S1flows | grep -E 'priority=7[[23]] ' | \
+        grep -e nd_na -e nd_rs -e nd_ra | ovn_strip_lflows
+}
+
+dnl By default ND NA/RS/RA are flooded to all ports, including routers.
+AT_CHECK([check_l2_lkup_nd], [0], [dnl
+  table=??(ls_in_l2_lkup      ), priority=72   , match=(eth.mcast && (nd_na || nd_rs || nd_ra)), action=(outport = "_MC_flood"; output;)
+])
+
+dnl With broadcast-arps-to-all-routers=false, NA and RA are not sent to
+dnl routers and RS is only sent to the routers that reply to it.
+check ovn-nbctl --wait=sb set Logical_Switch S1 \
+    other_config:broadcast-arps-to-all-routers=false
+AT_CHECK([check_l2_lkup_nd], [0], [dnl
+  table=??(ls_in_l2_lkup      ), priority=72   , match=(eth.mcast && (nd_na || nd_rs || nd_ra)), action=(outport = "_MC_flood"; output;)
+  table=??(ls_in_l2_lkup      ), priority=73   , match=(eth.mcast && (nd_na || nd_ra)), action=(outport = "_MC_flood_l2"; output;)
+  table=??(ls_in_l2_lkup      ), priority=73   , match=(eth.mcast && nd_rs), action=(clone { outport = "S1-R1"; output; }; outport = "_MC_flood_l2"; output;)
+])
+
+dnl Configuring RA on R2 makes it receive RS too.
+check ovn-nbctl --wait=sb set logical_router_port R2-S1 \
+    ipv6_ra_configs:address_mode=dhcpv6_stateless
+AT_CHECK([check_l2_lkup_nd], [0], [dnl
+  table=??(ls_in_l2_lkup      ), priority=72   , match=(eth.mcast && (nd_na || nd_rs || nd_ra)), action=(outport = "_MC_flood"; output;)
+  table=??(ls_in_l2_lkup      ), priority=73   , match=(eth.mcast && (nd_na || nd_ra)), action=(outport = "_MC_flood_l2"; output;)
+  table=??(ls_in_l2_lkup      ), priority=73   , match=(eth.mcast && nd_rs), action=(clone { outport = "S1-R1"; output; }; clone { outport = "S1-R2"; output; }; outport = "_MC_flood_l2"; output;)
+])
+
+dnl Disabled router ports and invalid address modes don't get RS.
+check ovn-nbctl --wait=sb set logical_router_port R1-S1 enabled=false
+check ovn-nbctl --wait=sb set logical_router_port R2-S1 \
+    ipv6_ra_configs:address_mode=invalid
+AT_CHECK([check_l2_lkup_nd], [0], [dnl
+  table=??(ls_in_l2_lkup      ), priority=72   , match=(eth.mcast && (nd_na || nd_rs || nd_ra)), action=(outport = "_MC_flood"; output;)
+  table=??(ls_in_l2_lkup      ), priority=73   , match=(eth.mcast && (nd_na || nd_ra)), action=(outport = "_MC_flood_l2"; output;)
+  table=??(ls_in_l2_lkup      ), priority=73   , match=(eth.mcast && nd_rs), action=(outport = "_MC_flood_l2"; output;)
+])
+
+check ovn-nbctl --wait=sb set Logical_Switch S1 \
+    other_config:broadcast-arps-to-all-routers=true
+AT_CHECK([check_l2_lkup_nd], [0], [dnl
+  table=??(ls_in_l2_lkup      ), priority=72   , match=(eth.mcast && (nd_na || nd_rs || nd_ra)), action=(outport = "_MC_flood"; output;)
+])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([ACL log replies -- flows])
 
 set_acl_options() {

@@ -1567,6 +1567,18 @@ This table implements switching behavior.  It contains these logical flows:
   ports of type ``router`` and ``remote`` ports with
   ``options:is_router=true``).
 
+- If ``other_config:broadcast-arps-to-all-routers=false``:
+
+  - A priority-73 flow that outputs all ND NA and ND RA packets with an
+    Ethernet broadcast or multicast ``eth.dst`` to the ``MC_FLOOD_L2``
+    multicast group, i.e., not to routers.
+
+  - A priority-73 flow that outputs all ND RS packets with an Ethernet
+    broadcast or multicast ``eth.dst`` to the ``MC_FLOOD_L2`` multicast group
+    and clones them to each enabled router port that replies to Router
+    Solicitations, i.e., that has ``ipv6_ra_configs:address_mode`` set and a
+    non link-local IPv6 address.
+
 - A priority-72 flow that outputs all ND NA (Neighbor Advertisement), ND RS
   (Router Solicitation) and ND RA (Router Advertisement) packets with an
   Ethernet broadcast or multicast ``eth.dst`` to the ``MC_FLOOD`` multicast

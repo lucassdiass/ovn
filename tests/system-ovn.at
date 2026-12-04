@@ -24580,3 +24580,113 @@ OVS_TRAFFIC_VSWITCHD_STOP(["/failed to query port patch-.*/d
 /connection dropped.*/d"])
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([broadcast-arps-to-all-routers - IPv6 RS to many routers])
+AT_KEYWORDS([ovn-bcast-routers])
+AT_SKIP_IF([test $HAVE_TCPDUMP = no])
+
+ovn_start
+
+OVS_TRAFFIC_VSWITCHD_START()
+ADD_BR([br-int])
+
+# Set external-ids in br-int needed for ovn-controller
+ovs-vsctl \
+        -- set Open_vSwitch . external-ids:system-id=hv1 \
+        -- set Open_vSwitch . external-ids:ovn-remote=unix:$ovs_base/ovn-sb/ovn-sb.sock \
+        -- set Open_vSwitch . external-ids:ovn-encap-type=geneve \
+        -- set Open_vSwitch . external-ids:ovn-encap-ip=169.0.0.1 \
+        -- set bridge br-int fail-mode=secure other-config:disable-in-band=true
+
+# Start ovn-controller
+start_daemon ovn-controller
+
+# Logical network:
+# One logical switch (sw) with two VIFs (sw-p1 with "unknown" addresses and
+# sw-p2) and N_ROUTERS router ports, each one connected to a different
+# distributed logical router.
+#
+# Multicast IPv6 Router Solicitations sent to _MC_flood are copied to every
+# router port, and each copy runs the whole router pipeline inline in the
+# same OpenFlow translation (only to be dropped there).  With enough routers
+# this goes over the OVS resubmit limit and the whole packet is dropped, so
+# not even the VIFs of the switch receive it.  With
+# broadcast-arps-to-all-routers=false the RS must not be flooded to the
+# routers, so it must reach sw-p2.
+N_ROUTERS=150
+
+check ovn-nbctl ls-add sw
+
+ADD_NAMESPACES(sw-p1)
+ADD_VETH(sw-p1, sw-p1, br-int, "10.0.0.1/24", "00:00:00:00:01:01")
+check ovn-nbctl lsp-add sw sw-p1 \
+    -- lsp-set-addresses sw-p1 "00:00:00:00:01:01 unknown"
+
+ADD_NAMESPACES(sw-p2)
+ADD_VETH(sw-p2, sw-p2, br-int, "10.0.0.2/24", "00:00:00:00:01:02")
+check ovn-nbctl lsp-add sw sw-p2 \
+    -- lsp-set-addresses sw-p2 "00:00:00:00:01:02 10.0.0.2"
+
+cmds=""
+for i in $(seq 1 $N_ROUTERS); do
+    mac=$(printf "00:00:00:00:%02x:%02x" $((i / 256)) $((i % 256)))
+    cmds="$cmds -- lr-add lr$i"
+    cmds="$cmds -- lrp-add lr$i lr$i-sw $mac fd00::1:$(printf %x $i)/64"
+    cmds="$cmds -- lsp-add-router-port sw sw-lr$i lr$i-sw"
+done
+check ovn-nbctl $cmds
+
+wait_for_ports_up sw-p1 sw-p2
+check ovn-nbctl --wait=hv sync
+
+# IPv6 Router Solicitation from sw-p1 to ff02::2:
+# Ether(src='00:00:00:00:01:01', dst='33:33:00:00:00:02') /
+# IPv6(src='fe80::f00d', dst='ff02::2', hlim=255) /
+# ICMPv6ND_RS() / ICMPv6NDOptSrcLLAddr(lladdr='00:00:00:00:01:01')
+rs_pkt=33330000000200000000010186dd6000000000103afffe80000000000000000000000000f00dff02000000000000000000000000000285008b1f000000000101000000000101
+
+send_rs() {
+    NS_EXEC([sw-p1], [python3 -c "import binascii, socket
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind(('sw-p1', 0))
+s.send(binascii.unhexlify('$rs_pkt'))"])
+}
+
+NETNS_START_TCPDUMP([sw-p2],
+    [-nn -U -i sw-p2 "ip6[[40]] == 133 and src host fe80::f00d"], [sw-p2-rs])
+
+# By default the RS is flooded to all the routers, which goes over the
+# resubmit limit and the packet is dropped.
+AT_CHECK([ovs-appctl ofproto/trace br-int in_port=ovs-sw-p1 $rs_pkt > trace])
+AT_CAPTURE_FILE([trace])
+AT_CHECK([grep -q "Translation failed (Too many resubmits)" trace])
+
+send_rs
+OVS_WAIT_UNTIL([ovs-appctl dpctl/dump-flows | grep "type=133" | grep -q "actions:drop"])
+AT_CHECK([cat sw-p2-rs.tcpdump | wc -l], [0], [0
+])
+
+# With broadcast-arps-to-all-routers=false the RS isn't flooded to the
+# routers anymore (none of them replies to RS) and it reaches sw-p2.
+check ovn-nbctl --wait=hv set logical_switch sw \
+    other_config:broadcast-arps-to-all-routers=false
+
+AT_CHECK([ovs-appctl ofproto/trace br-int in_port=ovs-sw-p1 $rs_pkt > trace])
+AT_CHECK([grep -q "Too many resubmits" trace], [1])
+
+OVS_WAIT_UNTIL([
+    send_rs
+    test $(cat sw-p2-rs.tcpdump | wc -l) -ge 1
+])
+
+OVN_CLEANUP_CONTROLLER([hv1])
+OVN_CLEANUP_NORTHD
+
+as
+OVS_TRAFFIC_VSWITCHD_STOP(["/failed to query port patch-.*/d
+/connection dropped.*/d
+/over 4096 resubmit actions on bridge br-int/d
+/ofproto_dpif_upcall.*Flow: icmp6.*ipv6_src=fe80::f00d/d"])
+AT_CLEANUP
+])

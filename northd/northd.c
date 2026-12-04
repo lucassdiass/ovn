@@ -11662,6 +11662,38 @@ build_lswitch_external_port(struct ovn_port *op,
     }
 }
 
+static bool
+ipv6_ra_address_mode_is_valid(const char *address_mode)
+{
+    return !strcmp(address_mode, "slaac") ||
+           !strcmp(address_mode, "dhcpv6_stateful") ||
+           !strcmp(address_mode, "dhcpv6_stateless");
+}
+
+/* Returns true if the logical router port 'op' replies to IPv6 Router
+ * Solicitations, i.e., if build_ND_RA_flows_for_lrouter_port() installs
+ * a Router Solicitation responder for it. */
+static bool
+lrp_replies_to_nd_rs(struct ovn_port *op)
+{
+    if (!op->nbrp || op->nbrp->peer || !op->peer) {
+        return false;
+    }
+
+    const char *address_mode = smap_get(&op->nbrp->ipv6_ra_configs,
+                                        "address_mode");
+    if (!address_mode || !ipv6_ra_address_mode_is_valid(address_mode)) {
+        return false;
+    }
+
+    for (size_t i = 0; i < op->lrp_networks.n_ipv6_addrs; i++) {
+        if (!in6_is_lla(&op->lrp_networks.ipv6_addrs[i].network)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Ingress table 30: Destination lookup, broadcast and multicast handling
  * (priority 70 - 100). */
 static void
@@ -11724,6 +11756,41 @@ build_lswitch_destination_lookup_bmcast(struct ovn_datapath *od,
                       "eth.mcast && (arp.op == 1 || nd_ns)",
                       "outport = \""MC_UNKNOWN"\"; output;",
                       lflow_ref);
+
+        /* Multicast ND NA and RA are the IPv6 equivalent of GARPs: don't
+         * flood them to all routers either.  Routers always drop RAs and
+         * only use unsolicited NAs for neighbor learning, which is
+         * disabled for GARPs too when this option is set to false. */
+        ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_LKUP, 73,
+                      "eth.mcast && (nd_na || nd_ra)",
+                      "outport = \""MC_FLOOD_L2"\"; output;",
+                      lflow_ref);
+
+        /* Router Solicitations only need to reach the routers that reply
+         * to them, i.e., the ones with IPv6 RA configured. */
+        struct svec rs_ports = SVEC_EMPTY_INITIALIZER;
+        struct ovn_port *op;
+        VECTOR_FOR_EACH (&od->router_ports, op) {
+            if (lsp_is_enabled(op->nbsp) && op->peer &&
+                lrp_replies_to_nd_rs(op->peer) &&
+                lrport_is_enabled(op->peer->nbrp)) {
+                svec_add(&rs_ports, op->json_key);
+            }
+        }
+        /* Keep the generated actions stable across recomputes. */
+        svec_sort(&rs_ports);
+
+        ds_clear(actions);
+        const char *rs_port;
+        size_t i;
+        SVEC_FOR_EACH (i, rs_port, &rs_ports) {
+            ds_put_format(actions, "clone { outport = %s; output; }; ",
+                          rs_port);
+        }
+        ds_put_cstr(actions, "outport = \""MC_FLOOD_L2"\"; output;");
+        ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_LKUP, 73,
+                      "eth.mcast && nd_rs", ds_cstr(actions), lflow_ref);
+        svec_destroy(&rs_ports);
     }
 
     /* ND NA, Router Solicitation and Router Advertisement should be
@@ -15614,9 +15681,7 @@ build_ND_RA_flows_for_lrouter_port(
     if (!address_mode) {
         return;
     }
-    if (strcmp(address_mode, "slaac") &&
-        strcmp(address_mode, "dhcpv6_stateful") &&
-        strcmp(address_mode, "dhcpv6_stateless")) {
+    if (!ipv6_ra_address_mode_is_valid(address_mode)) {
         static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 5);
         VLOG_WARN_RL(&rl, "Invalid address mode [%s] defined",
                      address_mode);
