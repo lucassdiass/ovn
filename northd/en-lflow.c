@@ -144,6 +144,12 @@ lflow_northd_handler(const struct engine_context *eng_ctx OVS_UNUSED,
         return EN_UNHANDLED;
     }
 
+    /* Updates of LRPs are not handled incrementally (see
+     * lflow_handle_northd_lrp_changes()). */
+    if (!hmapx_is_empty(&northd_data->trk_data.trk_lrps.updated)) {
+        return EN_UNHANDLED;
+    }
+
     struct lflow_data *lflow_data = data;
 
     struct lflow_input lflow_input;
@@ -158,6 +164,11 @@ lflow_northd_handler(const struct engine_context *eng_ctx OVS_UNUSED,
                                      &lflow_input,
                                      lflow_data->lflow_table,
                                      &lflow_data->trk_data.dirty_lflow_refs);
+
+    lflow_handle_northd_lrp_changes(&northd_data->trk_data.trk_lrps,
+                                    &lflow_input,
+                                    lflow_data->lflow_table,
+                                    &lflow_data->trk_data.dirty_lflow_refs);
 
     lflow_handle_northd_lb_changes(&northd_data->trk_data.trk_lbs,
                                    &lflow_input,
