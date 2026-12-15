@@ -414,11 +414,19 @@ sync_to_sb_pb_northd_handler(const struct engine_context *eng_ctx OVS_UNUSED,
         return EN_UNHANDLED;
     }
 
+    /* Updates of LRPs are not handled incrementally (see
+     * sync_pbs_for_northd_changed_lrps()). */
+    if (!hmapx_is_empty(&nd->trk_data.trk_lrps.updated)) {
+        return EN_UNHANDLED;
+    }
+
     struct ed_type_lr_stateful *lr_stateful_data =
         engine_get_input_data("lr_stateful", node);
 
     sync_pbs_for_northd_changed_ovn_ports(&nd->trk_data.trk_lsps,
                                           &lr_stateful_data->table);
+    sync_pbs_for_northd_changed_lrps(&nd->trk_data.trk_lrps,
+                                     &lr_stateful_data->table);
     return EN_HANDLED_UPDATED;
 }
 

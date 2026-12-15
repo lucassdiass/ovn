@@ -616,6 +616,13 @@ inc_proc_northd_init(struct ovsdb_idl_loop *nb,
                                 "nbrec_nat_by_logical_port",
                                 nbrec_nat_by_logical_port);
 
+    struct ovsdb_idl_index *nbrec_static_mac_binding_by_lport
+        = ovsdb_idl_index_create1(nb->idl,
+                                  &nbrec_static_mac_binding_col_logical_port);
+    engine_ovsdb_node_add_index(&en_nb_static_mac_binding,
+                                "nbrec_static_mac_binding_by_lport",
+                                nbrec_static_mac_binding_by_lport);
+
     struct ovsdb_idl_index *nbrec_mirror_by_type_and_sink
         = ovsdb_idl_index_create2(nb->idl, &nbrec_mirror_col_type,
                                   &nbrec_mirror_col_sink);
