@@ -2978,6 +2978,7 @@ en_ct_zones_is_valid(struct engine_node *node OVS_UNUSED)
 
 struct ed_type_mff_ovn_geneve {
     enum mf_field_id mff_ovn_geneve;
+    enum mf_field_id mff_ovn_geneve_vtep;
 };
 
 static void *
@@ -2999,8 +3000,11 @@ en_mff_ovn_geneve_run(const struct engine_context *eng_ctx OVS_UNUSED,
 {
     struct ed_type_mff_ovn_geneve *ed_mff_ovn_geneve = data;
     enum mf_field_id mff_ovn_geneve = ofctrl_get_mf_field_id();
-    if (ed_mff_ovn_geneve->mff_ovn_geneve != mff_ovn_geneve) {
+    enum mf_field_id mff_ovn_geneve_vtep = ofctrl_get_vtep_mf_field_id();
+    if (ed_mff_ovn_geneve->mff_ovn_geneve != mff_ovn_geneve
+        || ed_mff_ovn_geneve->mff_ovn_geneve_vtep != mff_ovn_geneve_vtep) {
         ed_mff_ovn_geneve->mff_ovn_geneve = mff_ovn_geneve;
+        ed_mff_ovn_geneve->mff_ovn_geneve_vtep = mff_ovn_geneve_vtep;
         return EN_UPDATED;
     }
     return EN_UNCHANGED;
@@ -5174,6 +5178,7 @@ static void init_physical_ctx(struct engine_node *node,
     p_ctx->local_datapaths = &rt_data->local_datapaths;
     p_ctx->ct_zones = ct_zones;
     p_ctx->mff_ovn_geneve = ed_mff_ovn_geneve->mff_ovn_geneve;
+    p_ctx->mff_ovn_geneve_vtep = ed_mff_ovn_geneve->mff_ovn_geneve_vtep;
     p_ctx->local_bindings = &rt_data->lbinding_data.bindings;
     p_ctx->patch_ofports = &non_vif_data->patch_ofports;
     p_ctx->chassis_tunnels = &non_vif_data->chassis_tunnels;

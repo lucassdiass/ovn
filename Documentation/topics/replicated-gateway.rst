@@ -250,6 +250,18 @@ node that holds the conntrack entry of its connection:
   power of two ranges need a single flow per peer, protocol and address
   family; other ranges are split into several aligned blocks.
 
+* When the external network is reached through L2 EVPN instead of a localnet
+  port (``dynamic-routing-vni`` on the logical switch), all the nodes use the
+  same anycast VTEP address (``external-ids:ovn-evpn-local-ip``) and the
+  replies come back over VXLAN.  The packets received from a remote VTEP are
+  forwarded in the same way, with the VNI as tunnel key and the address of
+  the remote VTEP in a Geneve option of their own, because the logical input
+  port of a remote VTEP is allocated by every node on its own.  The peer
+  processes them as if it had received them from that remote VTEP.  A
+  forwarded packet carries 50 bytes of Geneve headers plus 8 bytes for the
+  OVN option or 20 bytes for the VTEP option, which the MTU of the network
+  between the nodes must allow for.
+
 The traffic of a connection must keep going through the same node, which the
 underlay ensures by hashing the outer headers of the tunnel packets, as in
 the previous section.  The following is not covered:

@@ -6604,3 +6604,341 @@ done
 m_wait_row_count MAC_Binding 1 ip=172.20.0.50 logical_port=lr0-public
 
 AT_CLEANUP
+
+AT_SETUP([ovn multinode replicated gateway - shared SNAT IP over L2 EVPN])
+check_fake_multinode_setup
+cleanup_multinode_resources
+
+CHECK_VRF()
+
+# Two gateway nodes are deployed as one replicated gateway, as in the
+# "ovn multinode replicated gateway" test, and the provider switch is
+# extended to the fabric through L2 EVPN instead of a localnet port.  Both
+# nodes terminate the VXLAN tunnels in br-int with the same anycast VTEP
+# address, and each of them runs its own FRR with an EVPN session to the
+# border leaf.
+#
+#  ┌──────────────────┐   1.1.1.1/32: geneve encap IP and VTEP of the
+#  │  ovn-chassis-1   │   replicated gateway (pinned to one node at a time)
+#  │  sw0p1 10.0.0.3  ├──────────────┬───────────────────────────┐
+#  └──────────────────┘   ┌──────────┴─────────┐     ┌───────────┴────────┐
+#                         │  ovn-gw-1          │     │  ovn-gw-2          │
+#                         │  FRR, VTEP 1.1.1.1 │     │  FRR, VTEP 1.1.1.1 │
+#                         └──────────┬─────────┘     └───────────┬────────┘
+#                                    │   BGP EVPN + VXLAN (eth1) │
+#                         ┌──────────┴───────────────────────────┴────────┐
+#                         │  ovn-chassis-2: border leaf, FRR, VNI 10      │
+#                         │  fabric 172.20.0.50 (in br-10)                │
+#                         └───────────────────────────────────────────────┘
+#
+# As in the "shared SNAT IP with port ranges" test, both nodes share a single
+# SNAT external IP and translate to their own block of source ports.  The
+# replies come back over VXLAN to the anycast VTEP, and the node that
+# receives a reply to a connection translated by the other node forwards it
+# to that node through the SNAT peer tunnel, with the VNI and the address of
+# the border leaf VTEP.
+
+gw1=ovn-gw-1
+gw2=ovn-gw-2
+compute=ovn-chassis-1
+border=ovn-chassis-2
+replicated_gw_name=ovn-replicated-gw
+anycast_ip=1.1.1.1
+vni=10
+lr_mac=00:11:22:00:ff:01
+fabric_mac=00:00:00:00:00:50
+gw_as=4210000000
+border_as=4200000100
+
+m_underlay_ip() {
+    m_as $1 ip -4 addr show eth1 | grep inet | awk '{print $2}' | cut -d'/' -f1
+}
+
+central_ip=$( (m_central_as ip -4 addr show eth1 2>/dev/null || m_central_as ip -4 addr show eth2) | grep inet | awk '{print $2}' | cut -d'/' -f1)
+gw1_ip=$(m_underlay_ip $gw1)
+gw2_ip=$(m_underlay_ip $gw2)
+border_ip=$(m_underlay_ip $border)
+
+m_as $compute ip link del sw0p1-p
+m_as $border ip link del sw0p2-p
+m_as $border ip link del sw1p1-p
+
+# m_start_frr NODE
+#
+# Starts FRR with bgpd in the default network namespace of NODE.
+m_start_frr() {
+    check m_as $1 sed -i 's/bgpd=no/bgpd=yes/g' /etc/frr/daemons
+    check m_as $1 sed -i 's/StartLimitBurst=.*/StartLimitBurst=100/g' \
+        /usr/lib/systemd/system/frr.service
+    check m_as $1 systemctl daemon-reload
+    on_exit "m_as $1 systemctl stop frr"
+    check m_as $1 systemctl restart frr
+}
+
+# Bring up both gateway nodes as the same chassis, with the same encap IP,
+# and with the same EVPN configuration: the latter is also copied to the
+# shared Chassis record.  The VXLAN port must exist before the kernel VXLAN
+# device of the VNI is linked to it.
+for c in $gw1 $gw2; do
+    on_exit "multinode_setup_controller $c $c $(m_underlay_ip $c) $central_ip"
+    multinode_setup_controller $c $replicated_gw_name $anycast_ip \
+        $central_ip geneve $replicated_gw_name
+    on_exit "m_as $c ip addr del $anycast_ip/32 dev lo"
+    check m_as $c ip addr add $anycast_ip/32 dev lo
+    check m_as $c ovs-vsctl set open . \
+        external-ids:ovn-evpn-local-ip=$anycast_ip \
+        external-ids:ovn-evpn-vxlan-ports=4789
+    OVS_WAIT_UNTIL([m_as $c ip link show vxlan_sys_4789])
+done
+
+m_wait_row_count Chassis 1 name=$replicated_gw_name
+m_wait_row_count Encap 1 chassis_name=$replicated_gw_name
+OVS_WAIT_FOR_OUTPUT_UNQUOTED([m_central_as ovn-sbctl get Chassis $replicated_gw_name \
+    other_config:ovn-evpn-local-ip | tr -d '"'], [0], [dnl
+$anycast_ip
+])
+
+# pin_path NODE GW
+#
+# Routes the anycast address from NODE through GW only.
+pin_path() {
+    check m_as $1 ip route replace $anycast_ip/32 via $2 dev eth1
+}
+
+for c in $compute $border; do
+    on_exit "m_as $c ip route del $anycast_ip/32"
+    pin_path $c $gw1_ip
+done
+
+AS_BOX([Border leaf])
+m_start_frr $border
+
+on_exit "m_as $border ip link del vrf-$vni"
+check m_as $border ip link add vrf-$vni type vrf table $vni
+check m_as $border ip link set vrf-$vni up
+on_exit "m_as $border ip link del br-$vni"
+check m_as $border ip link add br-$vni type bridge
+check m_as $border ip link set br-$vni master vrf-$vni addrgenmode none
+check m_as $border ip link set br-$vni up
+on_exit "m_as $border ip link del vxlan-$vni"
+check m_as $border ip link add vxlan-$vni type vxlan id $vni dstport 4789 \
+    local $border_ip nolearning
+check m_as $border ip link set vxlan-$vni master br-$vni
+check m_as $border ip link set vxlan-$vni up
+
+# A host of the fabric, behind the border leaf.
+on_exit "m_as $border ip netns del fabric"
+check m_as $border ip netns add fabric
+on_exit "m_as $border ip link del fab0-br"
+check m_as $border ip link add fab0-br type veth peer fab0
+check m_as $border ip link set fab0-br master br-$vni
+check m_as $border ip link set fab0-br up
+check m_as $border ip link set fab0 netns fabric
+check m_as $border ip netns exec fabric ip link set fab0 address $fabric_mac
+check m_as $border ip netns exec fabric ip addr add 172.20.0.50/24 dev fab0
+check m_as $border ip netns exec fabric ip link set fab0 up
+check m_as $border ip netns exec fabric ip route add 10.0.0.0/24 via 172.20.0.100
+
+echo "configure
+router bgp $border_as
+  bgp router-id $border_ip
+  no bgp ebgp-requires-policy
+  neighbor $gw1_ip remote-as $gw_as
+  neighbor $gw2_ip remote-as $gw_as
+  address-family l2vpn evpn
+    neighbor $gw1_ip activate
+    neighbor $gw2_ip activate
+    advertise-all-vni
+  exit-address-family
+" | podman exec -i $border vtysh
+
+AS_BOX([Replicated gateway nodes])
+# Same AS on both nodes: the border leaf does not reflect the routes of one
+# node to the other.  The router IDs, and so the route distinguishers, differ.
+for c in $gw1 $gw2; do
+    m_start_frr $c
+    echo "configure
+    router bgp $gw_as
+      bgp router-id $(m_underlay_ip $c)
+      no bgp ebgp-requires-policy
+      neighbor $border_ip remote-as $border_as
+      address-family l2vpn evpn
+        neighbor $border_ip activate
+        advertise-all-vni
+      exit-address-family
+    " | podman exec -i $c vtysh
+    m_setup_host_frr_vrf $c $vni $anycast_ip 00:00:00:01:00:0a
+done
+
+for c in $gw1 $gw2; do
+    OVS_WAIT_UNTIL([m_as $c vtysh -c "show bgp neighbors $border_ip" | \
+                    grep -q 'BGP state = Established'])
+done
+
+AS_BOX([Logical topology])
+check multinode_nbctl ls-add sw0
+check multinode_nbctl lsp-add sw0 sw0-port1
+check multinode_nbctl lsp-set-addresses sw0-port1 "50:54:00:00:00:03 10.0.0.3"
+
+check multinode_nbctl lr-add lr0
+check multinode_nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+check multinode_nbctl lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+
+check multinode_nbctl ls-add public
+check multinode_nbctl lrp-add lr0 lr0-public $lr_mac 172.20.0.100/24
+check multinode_nbctl lsp-add-router-port public public-lr0 lr0-public
+check multinode_nbctl lrp-set-gateway-chassis lr0-public $replicated_gw_name 10
+
+check multinode_nbctl set logical_switch public              \
+    other_config:dynamic-routing-vni=$vni                    \
+    other_config:dynamic-routing-bridge-ifname=br-$vni       \
+    other_config:dynamic-routing-vxlan-ifname=vxlan-$vni     \
+    other_config:dynamic-routing-advertise-ifname=lo-$vni    \
+    other_config:dynamic-routing-redistribute=fdb,ip
+
+m_as $compute /data/create_fake_vm.sh sw0-port1 sw0p1 50:54:00:00:00:03 1342 10.0.0.3 24 10.0.0.1 1000::3/64 1000::a
+
+check multinode_nbctl --wait=hv sync
+m_wait_for_ports_up sw0-port1
+m_wait_column "$(m_fetch_column Chassis _uuid name=$replicated_gw_name)" \
+    Port_Binding chassis logical_port=cr-lr0-public
+
+AS_BOX([EVPN control plane])
+# Both nodes learn the border leaf as remote VTEP.
+for c in $gw1 $gw2; do
+    OVS_WAIT_FOR_OUTPUT_UNQUOTED([m_as $c ovn-appctl evpn/remote-vtep-list], [0], [dnl
+IP: $border_ip, port: 4789, vni: $vni
+])
+done
+
+# The distributed gateway port is resident on both nodes, so both of them
+# advertise the MAC and IP of the router port.
+for c in $gw1 $gw2; do
+    OVS_WAIT_UNTIL([m_as $c bridge fdb show dev lo-$vni | grep -v ' vlan ' | \
+                    grep "^$lr_mac " | grep -q ' static'])
+    OVS_WAIT_UNTIL([m_as $c ip -4 neigh show to 172.20.0.100 dev br-$vni nud all | \
+                    grep "lladdr $lr_mac " | grep -q NOARP])
+done
+
+# The border leaf receives the router MAC from both nodes, one route per
+# route distinguisher, and both behind the anycast VTEP...
+OVS_WAIT_FOR_OUTPUT_UNQUOTED([m_as $border vtysh -c 'show bgp l2vpn evpn route' | \
+    grep --no-group-separator -A1 "\@<:@$lr_mac\@:>@\$" | \
+    grep -v '\@<:@' | awk '{print $1}'], [0], [dnl
+$anycast_ip
+$anycast_ip
+])
+
+# ... and installs a single entry for it, plus the flooding entry of the VNI
+# (from the type-3 routes of both nodes, with the same originator).
+OVS_WAIT_UNTIL([m_as $border bridge fdb show dev vxlan-$vni | \
+                grep "^$lr_mac " | grep -q "dst $anycast_ip "])
+OVS_WAIT_FOR_OUTPUT_UNQUOTED([m_as $border bridge fdb show dev vxlan-$vni | \
+    grep '^00:00:00:00:00:00 ' | grep -o 'dst @<:@0-9.@:>@*'], [0], [dnl
+dst $anycast_ip
+])
+
+AS_BOX([Shared SNAT IP])
+check multinode_nbctl lr-nat-add lr0 snat 172.20.0.200 10.0.0.0/24
+check multinode_nbctl static-mac-binding-add lr0-public 172.20.0.50 $fabric_mac
+check m_as $border ip netns exec fabric ip neigh replace 172.20.0.200 lladdr $lr_mac dev fab0
+# The connections that time out on purpose below must not leave SYN-ACK
+# retransmissions behind: they would go through the peer tunnel while the
+# test expects no forwarding.
+check m_as $border ip netns exec fabric sysctl -q -w net.ipv4.tcp_synack_retries=0
+M_NS_DAEMONIZE([$border], [fabric],
+               [python3 -m http.server --bind 172.20.0.50 8080 >/dev/null 2>&1],
+               [http-fabric.pid])
+
+# The Geneve option for the remote VTEP is negotiated on both nodes.
+for c in $gw1 $gw2; do
+    OVS_WAIT_UNTIL([m_as $c ovs-ofctl dump-tlv-map br-int | \
+                    grep -E -q '^ *0x102 +0x1 +16 +tun_metadata'])
+done
+
+# Disjoint SNAT port blocks.
+on_exit "m_as $gw1 ovs-vsctl remove open . external-ids ovn-snat-port-range"
+on_exit "m_as $gw2 ovs-vsctl remove open . external-ids ovn-snat-port-range"
+check m_as $gw1 ovs-vsctl set open . external-ids:ovn-snat-port-range=4096-8191
+check m_as $gw2 ovs-vsctl set open . external-ids:ovn-snat-port-range=8192-12287
+check multinode_nbctl --wait=hv sync
+
+check_curl() {
+    M_NS_CHECK_EXEC([$compute], [sw0p1],
+                    [curl -s -S -o /dev/null --max-time 5 -w "%{http_code}\n" \
+                         http://172.20.0.50:8080], [0], [dnl
+200
+])
+}
+
+# Packets of the flows of NODE that forward the replies received from the
+# border leaf to the block of its peer, and of the flows that receive them
+# from the peer.
+peer_tx_packets() {
+    m_as $1 ovs-ofctl --no-names dump-flows br-int table=OFTABLE_PHY_TO_LOG | grep "priority=1060," | \
+        grep -o "n_packets=[[0-9]]*" | cut -d= -f2 | awk '{s+=$1} END {print s+0}'
+}
+peer_rx_packets() {
+    port=$(m_as $1 ovs-vsctl get interface ovn-snatpeer ofport)
+    m_as $1 ovs-ofctl --no-names dump-flows br-int table=OFTABLE_PHY_TO_LOG | grep "priority=110," | \
+        grep "in_port=$port " | grep -o "n_packets=[[0-9]]*" | cut -d= -f2 | \
+        awk '{s+=$1} END {print s+0}'
+}
+
+# The connections are translated by ovn-gw-1 and the border leaf sends the
+# replies to ovn-gw-2.
+pin_path $compute $gw1_ip
+pin_path $border $gw2_ip
+
+# Without peers, the replies are lost on ovn-gw-2.
+M_NS_CHECK_EXEC([$compute], [sw0p1],
+                [curl -s -o /dev/null --max-time 3 http://172.20.0.50:8080],
+                [28])
+
+# With the peers configured, ovn-gw-2 forwards them to ovn-gw-1.
+for c in $gw1 $gw2; do
+    on_exit "m_as $c ovs-vsctl remove open . external-ids ovn-snat-peers ovn-snat-peer-encap-ip"
+done
+check m_as $gw1 ovs-vsctl set open . \
+    external-ids:ovn-snat-peer-encap-ip=$gw1_ip \
+    external-ids:ovn-snat-peers="$gw2_ip:8192-12287"
+check m_as $gw2 ovs-vsctl set open . \
+    external-ids:ovn-snat-peer-encap-ip=$gw2_ip \
+    external-ids:ovn-snat-peers="$gw1_ip:4096-8191"
+for c in $gw1 $gw2; do
+    OVS_WAIT_UNTIL([test "$(m_as $c ovs-vsctl get interface ovn-snatpeer ofport)" -gt 0])
+done
+check multinode_nbctl --wait=hv sync
+
+check_curl
+check_curl
+
+AT_CHECK([m_as $gw1 ovs-appctl dpctl/dump-conntrack | grep "dst=172.20.0.50" | \
+          grep -o "dst=172.20.0.200,sport=8080,dport=[[0-9]]*" | cut -d= -f4 | \
+          awk '$1 < 4096 || $1 > 8191' ], [0], [])
+AT_CHECK([test $(m_as $gw1 ovs-appctl dpctl/dump-conntrack | grep -c "dst=172.20.0.200,sport=8080") -ge 2])
+AT_CHECK([test $(peer_tx_packets $gw2) -gt 0])
+AT_CHECK([test $(peer_rx_packets $gw1) -gt 0])
+AT_CHECK([test $(peer_tx_packets $gw1) -eq 0])
+
+# When ovn-gw-2 translates the connections, its block is used and the
+# replies are processed locally.
+pin_path $compute $gw2_ip
+gw2_tx=$(peer_tx_packets $gw2)
+check_curl
+AT_CHECK([m_as $gw2 ovs-appctl dpctl/dump-conntrack | grep "dst=172.20.0.50" | \
+          grep -o "dst=172.20.0.200,sport=8080,dport=[[0-9]]*" | cut -d= -f4 | \
+          awk '$1 < 8192 || $1 > 12287' ], [0], [])
+AT_CHECK([test $(m_as $gw2 ovs-appctl dpctl/dump-conntrack | grep -c "dst=172.20.0.200,sport=8080") -ge 1])
+AT_CHECK([test $(peer_tx_packets $gw2) -eq $gw2_tx])
+
+# Removing the peers stops the forwarding again.
+pin_path $compute $gw1_ip
+check m_as $gw2 ovs-vsctl remove open . external-ids ovn-snat-peers
+OVS_WAIT_UNTIL([test -z "$(m_as $gw2 ovs-vsctl --bare --columns=name find port external_ids:ovn-snat-peer-tunnel=true)"])
+check multinode_nbctl --wait=hv sync
+M_NS_CHECK_EXEC([$compute], [sw0p1],
+                [curl -s -o /dev/null --max-time 3 http://172.20.0.50:8080],
+                [28])
+
+AT_CLEANUP

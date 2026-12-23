@@ -3230,6 +3230,50 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - Geneve option for SNAT peer VTEPs])
+AT_KEYWORDS([snat])
+ovn_start
+
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+dnl Both the OVN option and the VTEP option are mapped.
+OVS_WAIT_UNTIL([ovs-ofctl dump-tlv-map br-int | grep -E -q '0x102 +0x80 +4 +tun_metadata0$'])
+OVS_WAIT_UNTIL([ovs-ofctl dump-tlv-map br-int | grep -E -q '0x102 +0x1 +16 +tun_metadata1$'])
+
+dnl A restart finds both mappings and adds none.
+OVS_APP_EXIT_AND_WAIT([ovn-controller])
+start_daemon ovn-controller
+check ovn-nbctl --wait=hv sync
+AT_CHECK([ovs-ofctl dump-tlv-map br-int | grep -c tun_metadata], [0], [2
+])
+
+dnl Without a free field for the VTEP option, only that option is missing.
+OVS_APP_EXIT_AND_WAIT([ovn-controller])
+check ovs-ofctl del-flows br-int
+check ovs-ofctl del-tlv-map br-int
+mappings=
+for i in $(seq 1 63); do
+    mappings="$mappings{class=0xffff,type=$i,len=4}->tun_metadata$i,"
+done
+check ovs-ofctl add-tlv-map br-int "${mappings%,}"
+start_daemon ovn-controller
+OVS_WAIT_UNTIL([grep -q "no Geneve option free for the VTEP option" hv1/ovn-controller.log])
+check ovn-nbctl --wait=hv sync
+AT_CHECK([ovs-ofctl dump-tlv-map br-int | grep -E -c '0x102 +0x80 +4 +tun_metadata0$'], [0], [1
+])
+AT_CHECK([ovs-ofctl dump-tlv-map br-int | grep -E -c '0x102 +0x1 '], [1], [0
+])
+
+OVN_CLEANUP([hv1
+/no Geneve option free for the VTEP option/d])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([ovn-controller - Requested SNAT Zone in router creation transaction])
 ovn_start
 

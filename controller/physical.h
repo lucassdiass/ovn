@@ -44,6 +44,11 @@ struct snat_peer_config;
 #define OVN_GENEVE_CLASS 0x0102  /* Assigned Geneve class for OVN. */
 #define OVN_GENEVE_TYPE 0x80     /* Critical option. */
 #define OVN_GENEVE_LEN 4
+/* Option that carries the address of the remote VTEP of a reply forwarded
+ * between replicated gateway nodes, IPv4 as an IPv4-mapped IPv6 address.
+ * Not critical: a node that does not know it ignores it. */
+#define OVN_GENEVE_VTEP_TYPE 0x01
+#define OVN_GENEVE_VTEP_LEN 16
 
 struct physical_debug {
     uint32_t collector_set_id;
@@ -65,6 +70,9 @@ struct physical_ctx {
     struct hmap *local_datapaths;
     const struct shash *ct_zones;
     enum mf_field_id mff_ovn_geneve;
+    /* Geneve option for the remote VTEP of replies forwarded to SNAT peers,
+     * 0 if unavailable. */
+    enum mf_field_id mff_ovn_geneve_vtep;
     struct shash *local_bindings;
     struct simap *patch_ofports;
     struct hmap *chassis_tunnels;

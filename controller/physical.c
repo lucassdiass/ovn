@@ -1129,20 +1129,96 @@ put_chassis_mac_conj_id_flow(const struct sbrec_chassis_table *chassis_table,
     free_remote_chassis_macs();
 }
 
+/* Sets in 'match' the Geneve option 'mff' to the 'len' bytes in 'value'. */
+static void
+match_set_geneve_option(struct match *match, enum mf_field_id mff,
+                        const void *value, size_t len)
+{
+    const struct mf_field *mf = mf_from_id(mff);
+    union mf_value v, m;
+    memset(&v, 0, sizeof v);
+    memset(&m, 0, sizeof m);
+
+    memcpy(&v.tun_metadata[mf->n_bytes - len], value, len);
+    memset(&m.tun_metadata[mf->n_bytes - len], 0xff, len);
+    tun_metadata_set_match(mf, &v, &m, match, NULL);
+}
+
 /* Sets in 'match' the 32-bit OVN Geneve option to 'value'. */
 static void
 match_set_ovn_geneve(struct match *match, enum mf_field_id mff_ovn_geneve,
                      uint32_t value)
 {
-    const struct mf_field *mf = mf_from_id(mff_ovn_geneve);
-    union mf_value v, m;
-    memset(&v, 0, sizeof v);
-    memset(&m, 0, sizeof m);
-
     ovs_be32 be_value = htonl(value);
-    memcpy(&v.tun_metadata[mf->n_bytes - 4], &be_value, 4);
-    memset(&m.tun_metadata[mf->n_bytes - 4], 0xff, 4);
-    tun_metadata_set_match(mf, &v, &m, match, NULL);
+    match_set_geneve_option(match, mff_ovn_geneve, &be_value,
+                            sizeof be_value);
+}
+
+/* Adds to 'flow_table', in table 0 with 'priority', one flow for each
+ * combination of {IPv4, IPv6}, {TCP, UDP} and of the prefixes of the SNAT
+ * port block of 'peer', that matches 'base' plus unicast, non-fragmented
+ * packets with that destination port, with actions 'ofpacts'. */
+static void
+put_snat_peer_block_flows(const struct snat_peer *peer,
+                          const struct match *base, uint16_t priority,
+                          const struct uuid *uuid,
+                          const struct ofpbuf *ofpacts,
+                          struct ovn_desired_flow_table *flow_table)
+{
+    static const uint16_t dl_types[] = { ETH_TYPE_IP, ETH_TYPE_IPV6 };
+    static const uint8_t nw_protos[] = { IPPROTO_TCP, IPPROTO_UDP };
+    const struct eth_addr eth_mcast = ETH_ADDR_C(01, 00, 00, 00, 00, 00);
+
+    /* Split the block into prefixes that can be matched with a mask: the
+     * largest aligned power of two block starting at 'lo' that does not go
+     * past the end of the range, repeatedly. */
+    uint32_t lo = peer->port_min;
+    while (lo <= peer->port_max) {
+        uint32_t size = lo ? (lo & -lo) : 0x10000;
+        while (lo + size - 1 > peer->port_max) {
+            size >>= 1;
+        }
+        ovs_be16 tp_dst = htons(lo);
+        ovs_be16 tp_mask = htons((uint16_t) ~(size - 1));
+
+        for (size_t j = 0; j < ARRAY_SIZE(dl_types); j++) {
+            for (size_t k = 0; k < ARRAY_SIZE(nw_protos); k++) {
+                struct match match = *base;
+                match_set_dl_dst_masked(&match, eth_addr_zero, eth_mcast);
+                match_set_dl_type(&match, htons(dl_types[j]));
+                match_set_nw_proto(&match, nw_protos[k]);
+                match_set_nw_frag_masked(&match, 0, FLOW_NW_FRAG_MASK);
+                match_set_tp_dst_masked(&match, tp_dst, tp_mask);
+                ofctrl_add_flow(flow_table, OFTABLE_PHY_TO_LOG, priority,
+                                uuid->parts[0], &match, ofpacts, uuid);
+            }
+        }
+        lo += size;
+    }
+}
+
+/* Appends to 'ofpacts' the actions that send a packet to the SNAT peer
+ * 'peer' through the SNAT peer tunnel.  With 'from_tunnel', for a packet
+ * received from a tunnel, the tunnel addresses of both families are cleared
+ * first: the packet may carry the addresses of the other family. */
+static void
+put_snat_peer_output(const struct physical_ctx *ctx,
+                     const struct snat_peer *peer, bool from_tunnel,
+                     struct ofpbuf *ofpacts)
+{
+    if (from_tunnel) {
+        ovs_be32 zero4 = 0;
+        struct in6_addr zero6 = in6addr_any;
+        put_load_bytes(&zero4, sizeof zero4, MFF_TUN_SRC, 0, 32, ofpacts);
+        put_load_bytes(&zero4, sizeof zero4, MFF_TUN_DST, 0, 32, ofpacts);
+        put_load_bytes(&zero6, sizeof zero6, MFF_TUN_IPV6_SRC, 0, 128,
+                       ofpacts);
+        put_load_bytes(&zero6, sizeof zero6, MFF_TUN_IPV6_DST, 0, 128,
+                       ofpacts);
+    }
+    put_set_tunnel_ip(ctx->snat_peers->local_ip, true, ofpacts);
+    put_set_tunnel_ip(peer->ip, false, ofpacts);
+    ofpact_put_OUTPUT(ofpacts)->port = ctx->snat_peer_ofport;
 }
 
 /* Replicated gateway SNAT peers (see snat-peer.h).
@@ -1196,9 +1272,14 @@ put_snat_peer_flows(const struct physical_ctx *ctx,
                     &binding->header_.uuid);
 
     /* Replies that belong to a peer. */
-    static const uint16_t dl_types[] = { ETH_TYPE_IP, ETH_TYPE_IPV6 };
-    static const uint8_t nw_protos[] = { IPPROTO_TCP, IPPROTO_UDP };
-    const struct eth_addr eth_mcast = ETH_ADDR_C(01, 00, 00, 00, 00, 00);
+    struct match base;
+    match_init_catchall(&base);
+    match_set_in_port(&base, ofport);
+    if (tag) {
+        match_set_dl_vlan(&base, htons(tag), 0);
+    } else {
+        match_set_dl_tci_masked(&base, 0, htons(VLAN_CFI));
+    }
 
     for (size_t i = 0; i < cfg->n_peers; i++) {
         const struct snat_peer *peer = &cfg->peers[i];
@@ -1209,44 +1290,9 @@ put_snat_peer_flows(const struct physical_ctx *ctx,
         }
         put_load(dp_key, MFF_TUN_ID, 0, 24, ofpacts);
         put_load(geneve_value, ctx->mff_ovn_geneve, 0, 32, ofpacts);
-        put_set_tunnel_ip(cfg->local_ip, true, ofpacts);
-        put_set_tunnel_ip(peer->ip, false, ofpacts);
-        ofpact_put_OUTPUT(ofpacts)->port = ctx->snat_peer_ofport;
-
-        /* Split the block into prefixes that can be matched with a mask:
-         * the largest aligned power of two block starting at 'lo' that
-         * does not go past the end of the range, repeatedly. */
-        uint32_t lo = peer->port_min;
-        while (lo <= peer->port_max) {
-            uint32_t size = lo ? (lo & -lo) : 0x10000;
-            while (lo + size - 1 > peer->port_max) {
-                size >>= 1;
-            }
-            ovs_be16 tp_dst = htons(lo);
-            ovs_be16 tp_mask = htons((uint16_t) ~(size - 1));
-
-            for (size_t j = 0; j < ARRAY_SIZE(dl_types); j++) {
-                for (size_t k = 0; k < ARRAY_SIZE(nw_protos); k++) {
-                    match_init_catchall(&match);
-                    match_set_in_port(&match, ofport);
-                    if (tag) {
-                        match_set_dl_vlan(&match, htons(tag), 0);
-                    } else {
-                        match_set_dl_tci_masked(&match, 0, htons(VLAN_CFI));
-                    }
-                    match_set_dl_dst_masked(&match, eth_addr_zero,
-                                            eth_mcast);
-                    match_set_dl_type(&match, htons(dl_types[j]));
-                    match_set_nw_proto(&match, nw_protos[k]);
-                    match_set_nw_frag_masked(&match, 0, FLOW_NW_FRAG_MASK);
-                    match_set_tp_dst_masked(&match, tp_dst, tp_mask);
-                    ofctrl_add_flow(flow_table, OFTABLE_PHY_TO_LOG, 170,
-                                    binding->header_.uuid.parts[0], &match,
-                                    ofpacts, &binding->header_.uuid);
-                }
-            }
-            lo += size;
-        }
+        put_snat_peer_output(ctx, peer, false, ofpacts);
+        put_snat_peer_block_flows(peer, &base, 170, &binding->header_.uuid,
+                                  ofpacts, flow_table);
     }
 }
 
@@ -3572,8 +3618,87 @@ evpn_local_ip_map_destroy(struct evpn_local_ip_map *map)
     hmap_destroy(&map->vni_ip6);
 }
 
+/* Replicated gateway SNAT peers, for the replies received from the remote
+ * VTEP of the EVPN 'binding' (see put_snat_peer_flows() for the replies
+ * received on a localnet port).
+ *
+ * The binding key of a remote VTEP is allocated by every node on its own,
+ * so it cannot be sent to a peer.  The replies are sent instead with the
+ * VNI as tunnel key and with the address of the remote VTEP in the VTEP
+ * Geneve option, and the peer looks up its own binding for them.
+ *
+ * Table 0, priority 1060, for every peer and for every 'tp_dst' prefix of
+ * its SNAT port block:
+ *
+ *   Unicast, non-fragmented TCP and UDP packets received from the remote
+ *   VTEP, as matched by the priority 1050 EVPN ingress flow, whose
+ *   destination port belongs to the peer's block are sent to the peer.
+ *
+ * Table 0, priority 110:
+ *
+ *   Packets received from a peer for this remote VTEP and VNI are processed
+ *   exactly as if they had been received from the remote VTEP.  They are
+ *   never forwarded again. */
 static void
-physical_consider_evpn_binding(const struct evpn_binding *binding,
+put_snat_peer_evpn_flows(const struct physical_ctx *ctx,
+                         const struct evpn_binding *binding,
+                         ovs_be32 local_ip4, const struct in6_addr *local_ip6,
+                         struct ofpbuf *ofpacts,
+                         struct ovn_desired_flow_table *flow_table)
+{
+    const struct snat_peer_config *cfg = ctx->snat_peers;
+    if (!cfg || !snat_peer_config_is_enabled(cfg) || !ctx->snat_peer_ofport
+        || !ctx->mff_ovn_geneve_vtep) {
+        return;
+    }
+
+    struct match match;
+
+    /* Packets received from a peer. */
+    ofpbuf_clear(ofpacts);
+    match_init_catchall(&match);
+    match_set_in_port(&match, ctx->snat_peer_ofport);
+    match_set_tun_id(&match, htonll(binding->vni));
+    match_set_geneve_option(&match, ctx->mff_ovn_geneve_vtep,
+                            &binding->remote_ip, sizeof binding->remote_ip);
+    put_load(binding->dp_key, MFF_LOG_DATAPATH, 0, 32, ofpacts);
+    put_load(binding->binding_key, MFF_LOG_INPORT, 0, 32, ofpacts);
+    put_resubmit(OFTABLE_LEARN_REMOTE_FDB, ofpacts);
+    put_resubmit(OFTABLE_LOG_INGRESS_PIPELINE, ofpacts);
+    ofctrl_add_flow(flow_table, OFTABLE_PHY_TO_LOG, 110,
+                    binding->flow_uuid.parts[0], &match, ofpacts,
+                    &binding->flow_uuid);
+
+    /* Replies that belong to a peer. */
+    struct match base;
+    match_init_catchall(&base);
+    match_set_in_port(&base, binding->tunnel_ofport);
+    match_set_tun_id(&base, htonll(binding->vni));
+    if (local_ip4) {
+        match_set_tun_src(&base,
+                          in6_addr_get_mapped_ipv4(&binding->remote_ip));
+        match_set_tun_dst(&base, local_ip4);
+    } else {
+        match_set_tun_ipv6_src(&base, &binding->remote_ip);
+        match_set_tun_ipv6_dst(&base, local_ip6);
+    }
+
+    for (size_t i = 0; i < cfg->n_peers; i++) {
+        const struct snat_peer *peer = &cfg->peers[i];
+
+        ofpbuf_clear(ofpacts);
+        put_load(binding->vni, MFF_TUN_ID, 0, 24, ofpacts);
+        put_load_bytes(&binding->remote_ip, sizeof binding->remote_ip,
+                       ctx->mff_ovn_geneve_vtep, 0, 128, ofpacts);
+        put_snat_peer_output(ctx, peer, true, ofpacts);
+        put_snat_peer_block_flows(peer, &base, 1060, &binding->flow_uuid,
+                                  ofpacts, flow_table);
+    }
+}
+
+static void
+physical_consider_evpn_binding(const struct physical_ctx *ctx,
+                               const struct evpn_binding *binding,
                                const struct evpn_local_ip_map *vni_ip_map,
                                struct ofpbuf *ofpacts, struct match *match,
                                struct ovn_desired_flow_table *flow_table)
@@ -3714,6 +3839,9 @@ physical_consider_evpn_binding(const struct evpn_binding *binding,
     ofctrl_add_flow(flow_table, OFTABLE_LEARN_REMOTE_FDB, 100,
                     binding->flow_uuid.parts[0],
                     match, ofpacts, &binding->flow_uuid);
+
+    put_snat_peer_evpn_flows(ctx, binding, local_ip4, local_ip6, ofpacts,
+                             flow_table);
 }
 
 static void
@@ -3937,7 +4065,7 @@ physical_eval_evpn_flows(const struct physical_ctx *ctx,
     const struct evpn_binding *binding;
 
     HMAP_FOR_EACH (binding, hmap_node, ctx->evpn_bindings) {
-        physical_consider_evpn_binding(binding, &vni_ip_map, ofpacts,
+        physical_consider_evpn_binding(ctx, binding, &vni_ip_map, ofpacts,
                                        &match, flow_table);
     }
 
@@ -4112,7 +4240,7 @@ physical_handle_evpn_binding_changes(
         const struct evpn_binding *binding = node->data;
 
         ofctrl_remove_flows(flow_table, &binding->flow_uuid);
-        physical_consider_evpn_binding(binding, &vni_ip_map, &ofpacts,
+        physical_consider_evpn_binding(ctx, binding, &vni_ip_map, &ofpacts,
                                        &match, flow_table);
     }
 

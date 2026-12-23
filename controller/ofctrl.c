@@ -366,6 +366,12 @@ static bool wait_before_clear_proceed = false;
 /* Transaction IDs for messages in flight to the switch. */
 static ovs_be32 xid, xid2;
 
+/* Transaction ID of the NXT_TLV_TABLE_MOD that adds the VTEP option, and
+ * whether the one in 'xid' adds the main OVN option, in
+ * S_TLV_TABLE_MOD_SENT. */
+static ovs_be32 xid_vtep;
+static bool vtep_mod_sent, main_mod_sent;
+
 /* Counter for in-flight OpenFlow messages on 'swconn'.  We only send a new
  * round of flow table modifications to the switch when the counter falls to
  * zero, to avoid unbounded buffering. */
@@ -404,6 +410,12 @@ static void ofctrl_meter_bands_clear(void);
  * the option we requested (we don't know whether we obtained it yet).  In
  * S_CLEAR_FLOWS or S_UPDATE_FLOWS, this is really the option we have. */
 static enum mf_field_id mff_ovn_geneve;
+
+/* MFF_* field ID for the Geneve option that carries the address of the
+ * remote VTEP of a reply forwarded between replicated gateway nodes (see
+ * snat-peer.h), with the same lifecycle as 'mff_ovn_geneve'.  0 if the
+ * switch had no room for it: only that feature is disabled then. */
+static enum mf_field_id mff_ovn_geneve_vtep;
 
 /* Indicates if we just went through the S_CLEAR_FLOWS state, which means we
  * need to perform a one time deletion for all the existing flows, groups and
@@ -470,12 +482,14 @@ recv_S_NEW(const struct ofp_header *oh OVS_UNUSED,
  *
  * If we receive an NXT_TLV_TABLE_REPLY:
  *
- *     - If it contains our tunnel metadata option, assign its field ID to
- *       mff_ovn_geneve and transition to S_WAIT_BEFORE_CLEAR.
+ *     - If it contains our tunnel metadata options, assign their field IDs
+ *       to mff_ovn_geneve and mff_ovn_geneve_vtep and transition to
+ *       S_WAIT_BEFORE_CLEAR.
  *
- *     - Otherwise, if there is an unused tunnel metadata field ID, send
- *       NXT_TLV_TABLE_MOD and OFPT_BARRIER_REQUEST, and transition to
- *       S_TLV_TABLE_MOD_SENT.
+ *     - Otherwise, if there are unused tunnel metadata field IDs, send one
+ *       NXT_TLV_TABLE_MOD for each missing option and OFPT_BARRIER_REQUEST,
+ *       and transition to S_TLV_TABLE_MOD_SENT.  The VTEP option is only
+ *       requested if a field ID is left after the main one.
  *
  *     - Otherwise, log an error, disable Geneve, and transition to
  *       S_WAIT_BEFORE_CLEAR.
@@ -490,48 +504,13 @@ run_S_TLV_TABLE_REQUESTED(void)
 {
 }
 
-static bool
-process_tlv_table_reply(const struct ofputil_tlv_table_reply *reply)
+static ovs_be32
+queue_tlv_map_add(uint8_t option_type, uint8_t option_len, unsigned int index)
 {
-    const struct ofputil_tlv_map *map;
-    uint64_t md_free = UINT64_MAX;
-    BUILD_ASSERT(TUN_METADATA_NUM_OPTS == 64);
-
-    LIST_FOR_EACH (map, list_node, &reply->mappings) {
-        if (map->option_class == OVN_GENEVE_CLASS
-            && map->option_type == OVN_GENEVE_TYPE
-            && map->option_len == OVN_GENEVE_LEN) {
-            if (map->index >= TUN_METADATA_NUM_OPTS) {
-                VLOG_ERR("desired Geneve tunnel option 0x%"PRIx16","
-                         "%"PRIu8",%"PRIu8" already in use with "
-                         "unsupported index %"PRIu16,
-                         map->option_class, map->option_type,
-                         map->option_len, map->index);
-                return false;
-            } else {
-                mff_ovn_geneve = MFF_TUN_METADATA0 + map->index;
-                state = S_WAIT_BEFORE_CLEAR;
-                return true;
-            }
-        }
-
-        if (map->index < TUN_METADATA_NUM_OPTS) {
-            md_free &= ~(UINT64_C(1) << map->index);
-        }
-    }
-
-    VLOG_DBG("OVN Geneve option not found");
-    if (!md_free) {
-        VLOG_ERR("no Geneve options free for use by OVN");
-        return false;
-    }
-
-    unsigned int index = rightmost_1bit_idx(md_free);
-    mff_ovn_geneve = MFF_TUN_METADATA0 + index;
     struct ofputil_tlv_map tm;
     tm.option_class = OVN_GENEVE_CLASS;
-    tm.option_type = OVN_GENEVE_TYPE;
-    tm.option_len = OVN_GENEVE_LEN;
+    tm.option_type = option_type;
+    tm.option_len = option_len;
     tm.index = index;
 
     struct ofputil_tlv_table_mod ttm;
@@ -539,7 +518,83 @@ process_tlv_table_reply(const struct ofputil_tlv_table_reply *reply)
     ovs_list_init(&ttm.mappings);
     ovs_list_push_back(&ttm.mappings, &tm.list_node);
 
-    xid = queue_msg(ofputil_encode_tlv_table_mod(OFP15_VERSION, &ttm));
+    return queue_msg(ofputil_encode_tlv_table_mod(OFP15_VERSION, &ttm));
+}
+
+static bool
+process_tlv_table_reply(const struct ofputil_tlv_table_reply *reply)
+{
+    const struct ofputil_tlv_map *map;
+    uint64_t md_free = UINT64_MAX;
+    BUILD_ASSERT(TUN_METADATA_NUM_OPTS == 64);
+
+    mff_ovn_geneve = 0;
+    mff_ovn_geneve_vtep = 0;
+    LIST_FOR_EACH (map, list_node, &reply->mappings) {
+        bool is_main = (map->option_class == OVN_GENEVE_CLASS
+                        && map->option_type == OVN_GENEVE_TYPE
+                        && map->option_len == OVN_GENEVE_LEN);
+        bool is_vtep = (map->option_class == OVN_GENEVE_CLASS
+                        && map->option_type == OVN_GENEVE_VTEP_TYPE
+                        && map->option_len == OVN_GENEVE_VTEP_LEN);
+
+        if (map->index >= TUN_METADATA_NUM_OPTS) {
+            if (is_main) {
+                VLOG_ERR("desired Geneve tunnel option 0x%"PRIx16","
+                         "%"PRIu8",%"PRIu8" already in use with "
+                         "unsupported index %"PRIu16,
+                         map->option_class, map->option_type,
+                         map->option_len, map->index);
+                return false;
+            }
+            continue;
+        }
+
+        md_free &= ~(UINT64_C(1) << map->index);
+        if (is_main) {
+            mff_ovn_geneve = MFF_TUN_METADATA0 + map->index;
+        } else if (is_vtep) {
+            mff_ovn_geneve_vtep = MFF_TUN_METADATA0 + map->index;
+        }
+    }
+
+    main_mod_sent = false;
+    vtep_mod_sent = false;
+
+    if (!mff_ovn_geneve) {
+        VLOG_DBG("OVN Geneve option not found");
+        if (!md_free) {
+            VLOG_ERR("no Geneve options free for use by OVN");
+            return false;
+        }
+
+        unsigned int index = rightmost_1bit_idx(md_free);
+        md_free &= ~(UINT64_C(1) << index);
+        mff_ovn_geneve = MFF_TUN_METADATA0 + index;
+        xid = queue_tlv_map_add(OVN_GENEVE_TYPE, OVN_GENEVE_LEN, index);
+        main_mod_sent = true;
+    }
+
+    if (!mff_ovn_geneve_vtep) {
+        VLOG_DBG("OVN Geneve VTEP option not found");
+        if (md_free) {
+            unsigned int index = rightmost_1bit_idx(md_free);
+            mff_ovn_geneve_vtep = MFF_TUN_METADATA0 + index;
+            xid_vtep = queue_tlv_map_add(OVN_GENEVE_VTEP_TYPE,
+                                         OVN_GENEVE_VTEP_LEN, index);
+            vtep_mod_sent = true;
+        } else {
+            VLOG_WARN("no Geneve option free for the VTEP option: "
+                      "replies received from EVPN VTEPs are not forwarded "
+                      "to the SNAT peers");
+        }
+    }
+
+    if (!main_mod_sent && !vtep_mod_sent) {
+        state = S_WAIT_BEFORE_CLEAR;
+        return true;
+    }
+
     xid2 = queue_msg(ofputil_encode_barrier_request(OFP15_VERSION));
     state = S_TLV_TABLE_MOD_SENT;
 
@@ -578,6 +633,7 @@ recv_S_TLV_TABLE_REQUESTED(const struct ofp_header *oh, enum ofptype type,
 
     /* Error path. */
     mff_ovn_geneve = 0;
+    mff_ovn_geneve_vtep = 0;
     state = S_WAIT_BEFORE_CLEAR;
 }
 
@@ -589,8 +645,10 @@ recv_S_TLV_TABLE_REQUESTED(const struct ofp_header *oh, enum ofptype type,
  *     - If the error is NXTTMFC_ALREADY_MAPPED or NXTTMFC_DUP_ENTRY, we
  *       raced with some other controller.  Transition to S_NEW.
  *
- *     - Otherwise, log an error, disable Geneve, and transition to
- *       S_WAIT_BEFORE_CLEAR.
+ *     - Otherwise, if it is about the main option, log an error, disable
+ *       Geneve, and transition to S_WAIT_BEFORE_CLEAR.  If it is about the
+ *       VTEP option, log a warning, disable only that option and keep
+ *       waiting for the barrier reply.
  *
  * If we receive OFPT_BARRIER_REPLY:
  *
@@ -608,11 +666,28 @@ recv_S_TLV_TABLE_MOD_SENT(const struct ofp_header *oh, enum ofptype type,
                           struct shash *pending_ct_zones OVS_UNUSED,
                           struct tracked_acl_ids *tracked_acl_ids OVS_UNUSED)
 {
-    if (oh->xid != xid && oh->xid != xid2) {
+    bool is_main = main_mod_sent && oh->xid == xid;
+    bool is_vtep = vtep_mod_sent && oh->xid == xid_vtep;
+
+    if (!is_main && !is_vtep && oh->xid != xid2) {
         ofctrl_recv(oh, type);
     } else if (oh->xid == xid2 && type == OFPTYPE_BARRIER_REPLY) {
         state = S_WAIT_BEFORE_CLEAR;
-    } else if (oh->xid == xid && type == OFPTYPE_ERROR) {
+    } else if (is_vtep && type == OFPTYPE_ERROR) {
+        enum ofperr error = ofperr_decode_msg(oh, NULL);
+        if (error == OFPERR_NXTTMFC_ALREADY_MAPPED ||
+            error == OFPERR_NXTTMFC_DUP_ENTRY) {
+            VLOG_INFO("raced with another controller adding "
+                      "Geneve option (%s); trying again",
+                      ofperr_to_string(error));
+            state = S_NEW;
+        } else {
+            VLOG_WARN("error adding Geneve VTEP option (%s): replies "
+                      "received from EVPN VTEPs are not forwarded to the "
+                      "SNAT peers", ofperr_to_string(error));
+            mff_ovn_geneve_vtep = 0;
+        }
+    } else if (is_main && type == OFPTYPE_ERROR) {
         enum ofperr error = ofperr_decode_msg(oh, NULL);
         if (error == OFPERR_NXTTMFC_ALREADY_MAPPED ||
             error == OFPERR_NXTTMFC_DUP_ENTRY) {
@@ -783,6 +858,15 @@ ofctrl_get_mf_field_id(void)
             || state == S_CLEAR_FLOWS
             || state == S_UPDATE_FLOWS
             ? mff_ovn_geneve : 0);
+}
+
+/* Returns the field ID of the Geneve option that carries the address of the
+ * remote VTEP of a reply forwarded to a SNAT peer, or 0 if it is not
+ * available. */
+enum mf_field_id
+ofctrl_get_vtep_mf_field_id(void)
+{
+    return ofctrl_get_mf_field_id() ? mff_ovn_geneve_vtep : 0;
 }
 
 /* Runs the OpenFlow state machine against 'br_int', which is local to the

@@ -37,8 +37,8 @@ Post v26.09.0
    - Added "external_ids:ovn-snat-peers", "ovn-snat-peer-encap-ip" and
      "ovn-snat-peer-dst-port" ovn-controller options.  The nodes of a
      replicated gateway that share a SNAT external IP forward the replies
-     received on a localnet port to the node that owns their destination
-     port, through a dedicated Geneve tunnel.
+     received on a localnet port or from an EVPN remote VTEP to the node
+     that owns their destination port, through a dedicated Geneve tunnel.
    - Incremental processing commands in ovn-appctl can select an engine
      by name with --engine=NAME. Use inc-engine/list-engines to discover
      names.

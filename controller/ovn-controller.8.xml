@@ -618,6 +618,20 @@
           peer processes the packet as if it had been received on its own
           localnet port, and never forwards it again.
         </p>
+
+        <p>
+          The same applies to the packets received from a remote VTEP of a
+          logical switch with EVPN (see <code>dynamic-routing-vni</code> in
+          <code>ovn-nb</code>(5)).  Since the logical input port of a remote
+          VTEP is allocated by every node on its own, these packets are sent
+          with the VNI as tunnel key and the address of the remote VTEP in a
+          Geneve option of their own (class 0x0102, type 0x01, 16 bytes),
+          and the peer processes them as if it had received them from that
+          remote VTEP.  <code>ovn-controller</code> maps this option in
+          <code>br-int</code> next to the main OVN option; if no option
+          field is left for it, it logs a warning and only these packets are
+          not forwarded.
+        </p>
       </dd>
 
       <dt><code>external_ids:ovn-snat-peer-encap-ip</code></dt>
